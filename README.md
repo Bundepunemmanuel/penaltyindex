@@ -41,5 +41,4 @@ Your business automatically pulls these free, messy US government fine records, 
 7. Technical & Payment Stack (Operating from Nigeria)
 
 • Data Sources (Free): DOL Open Data Portal (OSHA_inspection.zip & OSHA_violation.zip, updated daily) and EPA ECHO Data Downloads (ECHO_EXPORTER.ZIP, updated weekly).
-• Automation & Hosting ($0): Python script scheduled via GitHub Actions + free website/phone lookup via DuckDuckGo & BeautifulSoup + static site hosted on Cloudflare Pages + automated emails via Brevo free tier.
-• Payments & Withdrawals: Collect global USD card payments via Lemon Squeezy, Paddle, Gumroad, or Paystack, and withdraw directly to a Nigerian USD Domiciliary Account or via Payoneer.
+• Automation & Hosting ($0): Python script scheduled via GitHub Actions + free website/phone lookup via DuckDuckGo & BeautifulSoup.

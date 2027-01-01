@@ -1144,7 +1144,7 @@ function renderSeoShell({
   const safeDesc = escapeHtml(finalDesc);
   const safeCanon = escapeHtml(canonicalUrl);
   const origin = canonicalUrl ? new URL(canonicalUrl).origin : '';
-  const ogImage = origin ? `${origin}/og-card.svg` : '/og-card.svg';
+  const ogImage = origin ? `${origin}/og-image.png` : '/og-image.png';
 
   const trail = Array.isArray(breadcrumbs) && breadcrumbs.length > 0
     ? breadcrumbs
@@ -1182,7 +1182,7 @@ function renderSeoShell({
       const isLast = idx === trail.length - 1;
       if (isLast) return `<span class="crumb-current" aria-current="page">${escapeHtml(item.label)}</span>`;
       const link = idx === 0
-        ? `<a href="${escapeHtml(item.href || '/')}" class="brand-btn" style="color:#111827;text-decoration:none;"><span class="brand-mark" aria-hidden="true"></span><span>PenaltyIndex</span></a>`
+        ? `<a href="${escapeHtml(item.href || '/')}" class="brand-btn" style="color:#111827;text-decoration:none;"><img src="/favicon.svg" alt="" width="22" height="22" class="brand-mark" /><span>PenaltyIndex</span></a>`
         : `<a href="${escapeHtml(item.href || '/')}" class="crumb-root" style="text-decoration:none;">${escapeHtml(item.label)}</a>`;
       return `${link}<span class="crumb-sep" aria-hidden="true">/</span>`;
     })
@@ -1217,11 +1217,18 @@ function renderSeoShell({
   <meta property="og:description" content="${safeDesc}" />
   <meta property="og:url" content="${safeCanon}" />
   <meta property="og:image" content="${escapeHtml(ogImage)}" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="PenaltyIndex — US EPA and OSHA Public Penalty Directory" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="${safeTitle}" />
   <meta name="twitter:description" content="${safeDesc}" />
   <meta name="twitter:image" content="${escapeHtml(ogImage)}" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231d4ed8'/%3E%3Cpath d='M9 22v-7h3v7H9zm5.5 0V10h3v12h-3zm5.5 0v-5h3v5h-3z' fill='%23ffffff'/%3E%3C/svg%3E" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="/favicon-32x32.png" type="image/png" sizes="32x32" />
+  <link rel="shortcut icon" href="/favicon.ico" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -1353,26 +1360,6 @@ function renderAllCodeGuidesGrid(activeSlug) {
     </a>`;
   }).join('');
 }
-
-app.get('/og-card.svg', (_req, res) => {
-  res.setHeader('Cache-Control', 'public, max-age=86400');
-  res.type('image/svg+xml').send(`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-  <rect width="1200" height="630" fill="#111827"/>
-  <rect x="64" y="64" width="1072" height="502" rx="16" fill="#ffffff"/>
-  <rect x="112" y="112" width="44" height="44" rx="10" fill="#1d4ed8"/>
-  <path d="M123 142v-10h5v10h-5zm8.5 0v-18h5v18h-5zm8.5 0v-8h5v8h-5z" fill="#ffffff"/>
-  <text x="174" y="143" font-family="Inter, Arial, sans-serif" font-size="30" font-weight="700" fill="#111827">PenaltyIndex</text>
-  <text x="112" y="245" font-family="Inter, Arial, sans-serif" font-size="52" font-weight="700" fill="#111827">US EPA &amp; OSHA Enforcement</text>
-  <text x="112" y="308" font-family="Inter, Arial, sans-serif" font-size="52" font-weight="700" fill="#1d4ed8">Public Penalty Directory</text>
-  <text x="112" y="378" font-family="Inter, Arial, sans-serif" font-size="25" fill="#4b5563">Free searchable environmental fines, OSHA small/mid &amp; repeat citations, and CSV exports across all 50 states.</text>
-  <rect x="112" y="446" width="220" height="52" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="2"/>
-  <text x="142" y="479" font-family="monospace" font-size="20" font-weight="600" fill="#1d4ed8">50 US STATES</text>
-  <rect x="352" y="446" width="248" height="52" rx="8" fill="#f3f4f6" stroke="#d1d5db" stroke-width="2"/>
-  <text x="380" y="479" font-family="monospace" font-size="20" font-weight="600" fill="#111827">EPA + 3-LAYER OSHA</text>
-  <rect x="620" y="446" width="210" height="52" rx="8" fill="#f3f4f6" stroke="#d1d5db" stroke-width="2"/>
-  <text x="652" y="479" font-family="monospace" font-size="20" font-weight="600" fill="#111827">100% FREE CSV</text>
-</svg>`);
-});
 
 app.get('/robots.txt', (req, res) => {
   const base = safeBaseUrl(req);

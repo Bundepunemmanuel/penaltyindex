@@ -149,21 +149,12 @@ a:hover {
 }
 
 .brand-mark {
-  display: inline-block;
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  background: var(--accent);
-  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
   flex-shrink: 0;
-}
-
-.brand-mark::after {
-  content: "";
-  position: absolute;
-  inset: 4px;
-  border-radius: 2px;
-  border: 1.5px solid #ffffff;
 }
 
 .mobile-close-btn,

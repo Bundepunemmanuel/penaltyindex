@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EPA &amp; OSHA Violation &amp; Fine Lookup (Free) | PenaltyIndex</title>
+    <meta
+      name="description"
+      content="Search free US EPA fines and OSHA workplace citations across all 50 states. Filter by fine size, CFR code, or company and export unlimited CSVs."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="PenaltyIndex" />
+    <meta property="og:title" content="EPA &amp; OSHA Violation &amp; Fine Lookup (Free) | PenaltyIndex" />
+    <meta
+      property="og:description"
+      content="Search free US EPA fines and OSHA workplace citations across all 50 states. Filter by fine size, CFR code, or company and export unlimited CSVs."
+    />
+    <meta property="og:image" content="/og-card.svg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="EPA &amp; OSHA Violation &amp; Fine Lookup (Free) | PenaltyIndex" />
+    <meta
+      name="twitter:description"
+      content="Search free US EPA fines and OSHA workplace citations across all 50 states. Filter by fine size, CFR code, or company and export unlimited CSVs."
+    />
+    <meta name="twitter:image" content="/og-card.svg" />
+    <script type="application/ld+json">
+      [
+        {
+          "@context": "https://schema.org",
+          "@type": "WebApplication",
+          "name": "PenaltyIndex",
+          "applicationCategory": "BusinessApplication",
+          "operatingSystem": "All",
+          "isAccessibleForFree": true,
+          "description": "Free public directory of US EPA environmental penalties and OSHA workplace safety citations across all 50 states.",
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "USD"
+          }
+        },
+        {
+          "@context": "https://schema.org",
+          "@type": "BreadcrumbList",
+          "itemListElement": [
+            {
+              "@type": "ListItem",
+              "position": 1,
+              "name": "Home"
+            }
+          ]
+        }
+      ]
+    </script>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231d4ed8'/%3E%3Cpath d='M9 22v-7h3v7H9zm5.5 0V10h3v12h-3zm5.5 0v-5h3v5h-3z' fill='%23ffffff'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Mobile backdrop -->
+      <div class="mobile-backdrop" id="mobile-backdrop" hidden></div>
+
+      <!-- Sidebar -->
+      <aside class="sidebar" id="sidebar" aria-label="Primary navigation">
+        <div class="sidebar-brand">
+          <button type="button" class="brand-btn" id="brand-home-btn">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span>PenaltyIndex</span>
+          </button>
+          <button type="button" class="mobile-close-btn" id="mobile-close-btn" aria-label="Close menu">×</button>
+        </div>
+
+        <nav class="sidebar-nav" id="sidebar-nav">
+          <button type="button" class="nav-item active" data-view="overview">
+            <span>Lead Feed</span>
+          </button>
+          <button type="button" class="nav-item" data-view="states">
+            <span>State Hubs</span>
+          </button>
+          <button type="button" class="nav-item" data-view="guides">
+            <span>Code Guides</span>
+          </button>
+          <button type="button" class="nav-item" data-view="alerts">
+            <span>Saved Filters &amp; CSV</span>
+            <span class="nav-count" id="nav-alert-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="watchlist">
+            <span>Watchlist</span>
+            <span class="nav-count" id="nav-watchlist-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="sources">
+            <span>Data Sources</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <p class="footer-label" id="data-source-label">Free Public Directory</p>
+          <p class="footer-note" id="data-source-note">
+            No login or paywall. EPA ECHO (weekly) &amp; OSHA public records.
+          </p>
+        </div>
+      </aside>
+
+      <!-- Main Column -->
+      <div class="main-col">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Open menu">
+              ☰
+            </button>
+            <nav class="breadcrumb" aria-label="Breadcrumb">
+              <button type="button" class="crumb-root" id="crumb-home-btn">PenaltyIndex</button>
+              <span class="crumb-sep" aria-hidden="true">/</span>
+              <span class="crumb-current" id="crumb-current" aria-current="page">Lead Feed</span>
+            </nav>
+          </div>
+
+          <div class="topbar-actions">
+            <a href="/directory" class="btn btn-secondary">All 50 States</a>
+            <button type="button" class="btn btn-primary" id="top-export-btn">Export CSV</button>
+          </div>
+        </header>
+
+        <main class="main-content" id="app-main">
+          <nav class="breadcrumb-bar" aria-label="Breadcrumb">
+            <ol class="breadcrumb-list">
+              <li><a href="/">Home</a></li>
+              <li><span aria-current="page">EPA &amp; OSHA Lead Feed</span></li>
+            </ol>
+          </nav>
+          <noscript>
+            <section class="panel panel-pad">
+              <h1 class="page-title">PenaltyIndex — Public EPA &amp; OSHA Enforcement Directory</h1>
+              <p class="page-subtitle">Browse EPA ECHO facility fines and OSHA workplace safety citations across all 50 US states and major 29 CFR / EPA statutes.</p>
+              <div class="seo-chip-row" style="margin-top:16px;">
+                <a href="/directory" class="btn btn-primary">Browse All 50 States &amp; Codes</a>
+                <a href="/state/ohio" class="seo-chip">Ohio Enforcement</a>
+                <a href="/state/texas" class="seo-chip">Texas Enforcement</a>
+                <a href="/state/california" class="seo-chip">California Enforcement</a>
+                <a href="/code/29-cfr-1926-501" class="seo-chip">29 CFR 1926.501 Fall Protection</a>
+                <a href="/code/epa-caa-title-v" class="seo-chip">EPA Clean Air Act</a>
+              </div>
+            </section>
+          </noscript>
+        </main>
+
+        <footer class="site-footer">
+          <div class="site-footer-links">
+            <a href="/directory">All 50 States &amp; Codes</a>
+            <a href="/state/california">California</a>
+            <a href="/state/texas">Texas</a>
+            <a href="/state/ohio">Ohio</a>
+            <a href="/state/florida">Florida</a>
+            <a href="/state/new-york">New York</a>
+            <a href="/state/pennsylvania">Pennsylvania</a>
+            <a href="/code/29-cfr-1926-501">29 CFR 1926.501</a>
+            <a href="/code/epa-caa-title-v">EPA CAA Title V</a>
+            <a href="/sources">Data Sources</a>
+            <a href="/sources#privacy">Privacy Policy</a>
+            <a href="/sources#terms">Terms of Use</a>
+            <a href="/sitemap.xml">Sitemap</a>
+          </div>
+          <p class="site-footer-note">
+            100% free public compliance directory. Saved watchlists &amp; filters stay privately on your device.
+            EPA data from echodata.epa.gov; OSHA data from osha.gov and SpecStreamAI (CC BY 4.0).
+          </p>
+        </footer>
+      </div>
+    </div>
+
+    <script src="/js/data.js"></script>
+    <script src="/js/app.js"></script>
+  </body>
+</html>

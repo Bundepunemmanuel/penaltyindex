@@ -339,6 +339,15 @@ async function fetchEpaFacilitiesForState(rawState, minPenalty, limit, signal) {
     return cached.records;
   }
 
+  // Reuse full 0-min base pool when fresh so minPenalty changes filter instantaneously
+  const baseKey = `${rawState}:0:25`;
+  const baseCached = epaStateCache.get(baseKey);
+  if (baseCached && now - baseCached.ts < SEO_CACHE_TTL_MS && limit <= 25) {
+    return baseCached.records
+      .filter((c) => c.violations.reduce((s, v) => s + v.penaltyUsd, 0) >= minPenalty)
+      .slice(0, limit);
+  }
+
   const searchUrl = new URL('https://echodata.epa.gov/echo/echo_rest_services.get_facilities');
   searchUrl.searchParams.set('output', 'JSON');
   searchUrl.searchParams.set('p_st', rawState);
@@ -360,15 +369,22 @@ async function fetchEpaFacilitiesForState(rawState, minPenalty, limit, signal) {
   if (!pageResp.ok) return cached ? cached.records : [];
   const pageJson = await pageResp.json();
   const rawFacilities = Array.isArray(pageJson?.Results?.Facilities) ? pageJson.Results.Facilities : [];
-  const records = rawFacilities
+  const allMapped = rawFacilities
     .map((f) => mapEpaFacilityToProfile(f, rawState))
+    .filter((c) => c.violations.reduce((s, v) => s + v.penaltyUsd, 0) > 0)
+    .sort((a, b) => b.violations.reduce((s, v) => s + v.penaltyUsd, 0) - a.violations.reduce((s, v) => s + v.penaltyUsd, 0));
+
+  if (allMapped.length > 0) {
+    epaStateCache.set(baseKey, { ts: now, records: allMapped.slice(0, 25) });
+    markRealDataSynced();
+  }
+
+  const records = allMapped
     .filter((c) => c.violations.reduce((s, v) => s + v.penaltyUsd, 0) >= minPenalty)
-    .sort((a, b) => b.violations.reduce((s, v) => s + v.penaltyUsd, 0) - a.violations.reduce((s, v) => s + v.penaltyUsd, 0))
     .slice(0, limit);
 
   if (records.length > 0) {
     epaStateCache.set(key, { ts: now, records });
-    markRealDataSynced();
   }
   return records;
 }
@@ -774,7 +790,7 @@ app.get('/api/osha-3layer', async (req, res) => {
     };
 
     const newsFiltered = newsRaw
-      .filter((c) => (!filterState || c.state === filterState || c.state === 'US') && matchPen(c));
+      .filter((c) => (!filterState || c.state === filterState) && matchPen(c));
 
     // For small/mid fines, sort by newest citation date first so freshest fines surface at the top
     const smallFiltered = smallRaw
@@ -839,19 +855,20 @@ app.get('/api/live-combined', async (req, res) => {
     const smallRaw = smallRes.status === 'fulfilled' ? smallRes.value : [];
     const repeatRaw = repeatRes.status === 'fulfilled' ? repeatRes.value : [];
 
-    // Include matching state live news releases (or top 3 nationwide if none match this state)
-    const stateNews = newsRaw.filter((c) => c.state === rawState);
-    const oshaNews = stateNews.length > 0 ? stateNews : newsRaw.slice(0, 3);
+    const matchPen = (c) => c.violations.reduce((s, v) => s + (v.penaltyUsd || 0), 0) >= minPenalty;
+
+    // Only include live OSHA news releases that strictly belong to the selected state
+    const oshaNews = newsRaw.filter((c) => c.state === rawState && matchPen(c));
 
     // Recent small/mid OSHA fines in this state with real penalties (sorted newest first)
     const oshaSmall = smallRaw
-      .filter((c) => c.state === rawState && c.violations[0].penaltyUsd > 0)
+      .filter((c) => c.state === rawState && c.violations[0].penaltyUsd > 0 && matchPen(c))
       .sort((a, b) => String(b.violations[0].issuedDate).localeCompare(String(a.violations[0].issuedDate)))
       .slice(0, 18);
 
     // High-severity repeat OSHA cases in this state (sorted highest fine first)
     const oshaRepeat = repeatRaw
-      .filter((c) => c.state === rawState)
+      .filter((c) => c.state === rawState && matchPen(c))
       .sort((a, b) => b.violations[0].penaltyUsd - a.violations[0].penaltyUsd)
       .slice(0, 8);
 

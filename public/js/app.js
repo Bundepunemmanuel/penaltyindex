@@ -14,6 +14,7 @@
 
   const state = {
     view: 'overview',
+    sourceTab: 'combined', // 'combined' | 'epa' | 'small' | 'osha'
     dataMode: 'combined-live', // 'combined-live' | 'epa-live' | 'osha-3layer' | 'osha-live' | 'csv-import'
     dataLabel: 'Loading EPA & OSHA…',
     companies: [],
@@ -200,20 +201,12 @@
       if (getTotalPenalty(c) < f.minPenalty) return false;
       if (f.codeFilter && !c.violations.some((v) => v.code === f.codeFilter)) return false;
 
-      if (f.urgency === 'OVERDUE') {
-        if (!c.violations.some((v) => v.status !== 'Abated' && daysUntil(v.abatementDeadline) < 0)) return false;
-      } else if (f.urgency === 'DUE_15') {
-        if (!c.violations.some((v) => {
-          const d = daysUntil(v.abatementDeadline);
-          return v.status !== 'Abated' && d !== null && d >= 0 && d <= 15;
-        })) return false;
-      } else if (f.urgency === 'DUE_30') {
-        if (!c.violations.some((v) => {
-          const d = daysUntil(v.abatementDeadline);
-          return v.status !== 'Abated' && d !== null && d >= 0 && d <= 30;
-        })) return false;
+      if (f.urgency === 'OPEN') {
+        if (!c.violations.some((v) => v.status === 'Open' || v.status === 'Overdue')) return false;
       } else if (f.urgency === 'ABATED') {
-        if (!c.violations.every((v) => v.status === 'Abated')) return false;
+        if (!c.violations.every((v) => v.status === 'Abated' || v.status === 'Reported')) return false;
+      } else if (f.urgency === 'SEVERE') {
+        if (!c.violations.some((v) => /willful|repeat|significant/i.test(String(v.severity || '')))) return false;
       }
 
       if (q) {
@@ -397,43 +390,83 @@
     render();
   }
 
-  async function fetchLiveCombined() {
+  let activeFetchController = null;
+
+  function resetTableFilters() {
+    state.filters = { query: '', agency: 'ALL', state: 'ALL', industry: 'ALL', minPenalty: 0, urgency: 'ALL', codeFilter: '' };
+  }
+
+  function beginLiveFetch(label) {
+    if (activeFetchController) {
+      activeFetchController.abort();
+    }
+    activeFetchController = new AbortController();
     state.liveLoading = true;
+    state.companies = [];
+    state.selectedCompanyId = '';
+    state.lastBreakdown = '';
     state.sourceError = '';
-    state.dataLabel = `Fetching EPA + OSHA (${state.liveState})…`;
+    state.dataLabel = label;
     render();
+    return activeFetchController;
+  }
+
+  function refreshActiveSource() {
+    if (state.sourceTab === 'epa') return fetchLiveEpa();
+    if (state.sourceTab === 'small') {
+      if (state.liveMinPenalty >= 25000) {
+        state.sourceTab = 'osha';
+        return state.oshaEnabled ? fetchLiveOsha() : fetchOsha3Layer('all');
+      }
+      return fetchOsha3Layer('small', 25000);
+    }
+    if (state.sourceTab === 'osha') {
+      return state.oshaEnabled ? fetchLiveOsha() : fetchOsha3Layer('all');
+    }
+    return fetchLiveCombined();
+  }
+
+  async function fetchLiveCombined() {
+    state.sourceTab = 'combined';
+    const controller = beginLiveFetch(`Fetching EPA + OSHA (${state.liveState})…`);
 
     try {
       const url = `/api/live-combined?state=${encodeURIComponent(state.liveState)}&minPenalty=${encodeURIComponent(String(state.liveMinPenalty))}`;
-      const resp = await fetch(url);
+      const resp = await fetch(url, { signal: controller.signal });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data?.error || 'Could not fetch EPA + OSHA records.');
 
+      state.dataMode = 'combined-live';
+      resetTableFilters();
+
       if (!Array.isArray(data.records) || data.records.length === 0) {
-        state.sourceError = `No EPA or OSHA records matched ${state.liveState} with EPA fine >= ${fmtCurrency(state.liveMinPenalty)}.`;
+        state.companies = [];
+        state.selectedCompanyId = '';
+        state.lastBreakdown = '';
+        state.dataLabel = `EPA (0) + OSHA (0) — ${state.liveState}`;
+        state.sourceError = `No EPA or OSHA records matched ${state.liveState} with penalty >= ${fmtCurrency(state.liveMinPenalty)}.`;
       } else {
         state.companies = data.records;
         state.selectedCompanyId = data.records[0].id;
-        state.dataMode = 'combined-live';
         const bd = data.oshaBreakdown || {};
         state.dataLabel = `EPA (${data.epaCount}) + OSHA (${data.oshaCount}) — ${state.liveState}`;
         state.sourceError = '';
-        state.filters = { query: '', agency: 'ALL', state: 'ALL', industry: 'ALL', minPenalty: 0, urgency: 'ALL', codeFilter: '' };
-        // Keep helpful breakdown in console-free tooltip/note
         state.lastBreakdown = `OSHA layers: ${bd.liveReleases || 0} live releases, ${bd.smallMid || 0} small/mid fines, ${bd.repeat || 0} repeat cases`;
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       state.sourceError = err.message || 'Live public sources are temporarily unavailable. Please try again in a moment.';
       state.dataLabel = 'Source Temporarily Unavailable';
     } finally {
-      state.liveLoading = false;
-      render();
+      if (activeFetchController === controller) {
+        state.liveLoading = false;
+        render();
+      }
     }
   }
 
   async function fetchOsha3Layer(layer = 'all', maxPenalty = 0) {
-    state.liveLoading = true;
-    state.sourceError = '';
+    state.sourceTab = layer === 'small' ? 'small' : 'osha';
     const layerLabel =
       layer === 'small'
         ? 'OSHA Small/Mid Fines'
@@ -441,124 +474,164 @@
           ? 'OSHA Repeat Cases'
           : layer === 'news'
             ? 'OSHA Live Releases'
-            : 'OSHA 3-Layer';
-    state.dataLabel = `Fetching ${layerLabel}…`;
-    render();
+            : 'OSHA All';
+    const controller = beginLiveFetch(`Fetching ${layerLabel} (${state.liveState})…`);
 
     try {
+      const effectiveMin = layer === 'small' && state.liveMinPenalty >= 25000 ? 0 : state.liveMinPenalty;
       const qs = new URLSearchParams({
         state: layer === 'news' ? 'ALL' : state.liveState,
         layer,
-        minPenalty: '0',
+        minPenalty: String(effectiveMin),
       });
       if (maxPenalty > 0) qs.set('maxPenalty', String(maxPenalty));
-      const resp = await fetch(`/api/osha-3layer?${qs.toString()}`);
+      const resp = await fetch(`/api/osha-3layer?${qs.toString()}`, { signal: controller.signal });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data?.error || 'Could not fetch OSHA 3-layer data.');
 
+      state.dataMode = 'osha-3layer';
+      resetTableFilters();
+
       if (!Array.isArray(data.records) || data.records.length === 0) {
-        state.sourceError = `No ${layerLabel} matched ${state.liveState}. Try another state or view EPA + OSHA Live.`;
+        state.companies = [];
+        state.selectedCompanyId = '';
+        state.lastBreakdown = '';
+        state.dataLabel = `${layerLabel} (0 records${layer === 'news' ? '' : ` — ${state.liveState}`})`;
+        state.sourceError = `No ${layerLabel} matched ${state.liveState}${effectiveMin > 0 ? ` with fine >= ${fmtCurrency(effectiveMin)}` : ''}. Try lowering the minimum fine or picking another state.`;
       } else {
         state.companies = data.records;
         state.selectedCompanyId = data.records[0].id;
-        state.dataMode = 'osha-3layer';
         state.dataLabel = `${layerLabel} (${data.records.length} records${layer === 'news' ? '' : ` — ${state.liveState}`})`;
         state.lastBreakdown = data.counts
           ? `${data.counts.news || 0} live releases · ${data.counts.smallMid || 0} small/mid · ${data.counts.repeat || 0} repeat`
           : '';
-        state.filters = { query: '', agency: 'ALL', state: 'ALL', industry: 'ALL', minPenalty: 0, urgency: 'ALL', codeFilter: '' };
+        state.sourceError = '';
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       state.sourceError = err.message || 'Unable to reach OSHA data sources right now.';
     } finally {
-      state.liveLoading = false;
-      render();
+      if (activeFetchController === controller) {
+        state.liveLoading = false;
+        render();
+      }
     }
   }
 
   async function fetchLiveEpa() {
-    state.liveLoading = true;
-    state.sourceError = '';
-    state.dataLabel = `Fetching EPA ECHO (${state.liveState})…`;
-    render();
+    state.sourceTab = 'epa';
+    const controller = beginLiveFetch(`Fetching EPA ECHO (${state.liveState})…`);
 
     try {
       const url = `/api/epa-search?state=${encodeURIComponent(state.liveState)}&minPenalty=${encodeURIComponent(String(state.liveMinPenalty))}&limit=25`;
-      const resp = await fetch(url);
+      const resp = await fetch(url, { signal: controller.signal });
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data?.error || 'Could not fetch live EPA records.');
       }
+
+      state.dataMode = 'epa-live';
+      resetTableFilters();
+
       if (!Array.isArray(data.records) || data.records.length === 0) {
+        state.companies = [];
+        state.selectedCompanyId = '';
+        state.lastBreakdown = '';
+        state.dataLabel = `Live EPA ECHO — ${state.liveState} (0 shown)`;
         state.sourceError = `No major EPA ECHO facilities matched ${state.liveState} with penalty >= ${fmtCurrency(state.liveMinPenalty)}.`;
       } else {
         state.companies = data.records;
         state.selectedCompanyId = data.records[0].id;
-        state.dataMode = 'epa-live';
         state.dataLabel = `Live EPA ECHO — ${state.liveState} (${data.records.length} shown)`;
-        state.filters = { query: '', agency: 'ALL', state: 'ALL', industry: 'ALL', minPenalty: 0, urgency: 'ALL', codeFilter: '' };
+        state.sourceError = '';
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       state.sourceError = err.message || 'Unable to reach EPA ECHO API from this server.';
     } finally {
-      state.liveLoading = false;
-      render();
+      if (activeFetchController === controller) {
+        state.liveLoading = false;
+        render();
+      }
     }
   }
 
-
   async function fetchOshaNews() {
-    state.liveLoading = true;
-    state.sourceError = '';
-    state.dataLabel = 'Fetching live OSHA releases…';
-    render();
+    state.sourceTab = 'osha';
+    const controller = beginLiveFetch('Fetching live OSHA releases…');
 
     try {
-      const resp = await fetch('/api/osha-news');
+      const resp = await fetch('/api/osha-news', { signal: controller.signal });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data?.error || 'Could not reach osha.gov news releases.');
-      if (!Array.isArray(data.records) || data.records.length === 0) {
-        state.sourceError = 'No OSHA enforcement releases returned right now.';
+
+      state.dataMode = 'osha-live';
+      resetTableFilters();
+
+      const records = (Array.isArray(data.records) ? data.records : []).filter((c) => {
+        const penOk = getTotalPenalty(c) >= state.liveMinPenalty;
+        return penOk;
+      });
+
+      if (records.length === 0) {
+        state.companies = [];
+        state.selectedCompanyId = '';
+        state.dataLabel = 'Live OSHA Releases (0 national cases)';
+        state.sourceError = 'No OSHA enforcement releases matched your fine threshold right now.';
       } else {
-        state.companies = data.records;
-        state.selectedCompanyId = data.records[0].id;
-        state.dataMode = 'osha-live';
-        state.dataLabel = `Live OSHA Releases (${data.records.length} national cases)`;
-        state.filters = { query: '', agency: 'ALL', state: 'ALL', industry: 'ALL', minPenalty: 0, urgency: 'ALL', codeFilter: '' };
+        state.companies = records;
+        state.selectedCompanyId = records[0].id;
+        state.dataLabel = `Live OSHA Releases (${records.length} national cases)`;
+        state.sourceError = '';
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       state.sourceError = err.message || 'Unable to reach osha.gov right now.';
     } finally {
-      state.liveLoading = false;
-      render();
+      if (activeFetchController === controller) {
+        state.liveLoading = false;
+        render();
+      }
     }
   }
 
   async function fetchLiveOsha() {
-    state.liveLoading = true;
-    state.sourceError = '';
-    render();
+    state.sourceTab = 'osha';
+    const controller = beginLiveFetch(`Fetching DOL OSHA (${state.liveState})…`);
 
     try {
-      const resp = await fetch(`/api/osha-search?state=${encodeURIComponent(state.liveState)}`);
+      const resp = await fetch(`/api/osha-search?state=${encodeURIComponent(state.liveState)}`, { signal: controller.signal });
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data?.error || 'Could not fetch live OSHA records.');
       }
-      if (!Array.isArray(data.records) || data.records.length === 0) {
-        state.sourceError = `No OSHA inspections returned for ${state.liveState}.`;
+
+      state.dataMode = 'osha-live';
+      resetTableFilters();
+
+      const records = (Array.isArray(data.records) ? data.records : []).filter(
+        (c) => getTotalPenalty(c) >= state.liveMinPenalty
+      );
+
+      if (records.length === 0) {
+        state.companies = [];
+        state.selectedCompanyId = '';
+        state.dataLabel = `Live DOL OSHA — ${state.liveState} (0 shown)`;
+        state.sourceError = `No OSHA inspections matched ${state.liveState} with penalty >= ${fmtCurrency(state.liveMinPenalty)}.`;
       } else {
-        state.companies = data.records;
-        state.selectedCompanyId = data.records[0].id;
-        state.dataMode = 'osha-live';
-        state.dataLabel = `Live DOL OSHA — ${state.liveState} (${data.records.length} shown)`;
-        state.filters = { query: '', agency: 'ALL', state: 'ALL', industry: 'ALL', minPenalty: 0, urgency: 'ALL', codeFilter: '' };
+        state.companies = records;
+        state.selectedCompanyId = records[0].id;
+        state.dataLabel = `Live DOL OSHA — ${state.liveState} (${records.length} shown)`;
+        state.sourceError = '';
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       state.sourceError = err.message || 'Live OSHA API is not configured yet.';
     } finally {
-      state.liveLoading = false;
-      render();
+      if (activeFetchController === controller) {
+        state.liveLoading = false;
+        render();
+      }
     }
   }
 
@@ -586,52 +659,95 @@
   }
 
   // --- View Renderers ---
-  function renderOverview() {
-    const filtered = getFilteredCompanies();
+  function hasAnyTableFilter() {
+    return (
+      state.filters.query !== '' ||
+      state.filters.agency !== 'ALL' ||
+      state.filters.state !== 'ALL' ||
+      state.filters.industry !== 'ALL' ||
+      state.filters.minPenalty > 0 ||
+      state.filters.urgency !== 'ALL' ||
+      state.filters.codeFilter !== ''
+    );
+  }
+
+  function buildKpiStrip(filtered) {
     const totalPenalties = filtered.reduce((s, c) => s + getTotalPenalty(c), 0);
     const openAbatements = filtered.filter((c) =>
       c.violations.some((v) => v.status === 'Open' || v.status === 'Overdue')
     ).length;
-    const dualCount = filtered.filter((c) => getAgencies(c).length === 2).length;
-    const deadlineList = filtered
-      .flatMap((c) => c.violations)
-      .filter((v) => v.status !== 'Abated')
-      .map((v) => daysUntil(v.abatementDeadline))
-      .filter((d) => d !== null && d >= 0);
-    const avgDays = deadlineList.length
-      ? `${Math.round(deadlineList.reduce((a, b) => a + b, 0) / deadlineList.length)} days`
-      : '—';
+    const smallOshaCount = filtered.filter((c) => {
+      const p = getTotalPenalty(c);
+      return getAgencies(c).includes('OSHA') && p > 0 && p < 25000;
+    }).length;
+    const highSeverityCount = filtered.filter((c) =>
+      c.violations.some((v) => /willful|repeat|significant/i.test(String(v.severity || '')))
+    ).length;
 
+    return el('section', { id: 'lead-kpi-strip', class: 'kpi-strip' }, [
+      el('div', { class: 'kpi-cell' }, [
+        el('div', { class: 'kpi-label', text: 'Total Active Penalties' }),
+        el('div', { class: 'kpi-value', text: fmtCurrency(totalPenalties) }),
+        el('div', { class: 'kpi-sub', text: 'Across matching records' }),
+      ]),
+      el('div', { class: 'kpi-cell' }, [
+        el('div', { class: 'kpi-label', text: 'Open Active Cases' }),
+        el('div', { class: 'kpi-value', text: String(openAbatements) }),
+        el('div', { class: 'kpi-sub', text: 'Active violations shown' }),
+      ]),
+      el('div', { class: 'kpi-cell' }, [
+        el('div', { class: 'kpi-label', text: 'Small/Mid OSHA (<$25K)' }),
+        el('div', { class: 'kpi-value', text: String(smallOshaCount) }),
+        el('div', { class: 'kpi-sub', text: 'Routine & mid-tier fines' }),
+      ]),
+      el('div', { class: 'kpi-cell' }, [
+        el('div', { class: 'kpi-label', text: 'High-Severity Cases' }),
+        el('div', { class: 'kpi-value', text: String(highSeverityCount) }),
+        el('div', { class: 'kpi-sub', text: 'Willful, repeat, or SNC' }),
+      ]),
+    ]);
+  }
+
+  function renderOverview() {
+    const filtered = getFilteredCompanies();
     const stateOptions = Array.from(new Map(state.companies.map((c) => [c.state, c.stateName])).entries())
       .sort((a, b) => a[1].localeCompare(b[1]));
     const industryOptions = Array.from(new Set(state.companies.map((c) => c.industry))).sort();
 
-    // Source bar — clean production controls (EPA ECHO + 3-layer zero-key OSHA)
+    // Source bar — clean reactive production controls (EPA ECHO + 3-layer zero-key OSHA)
     const sourceBar = el('section', { class: 'source-bar' }, [
       el('div', { class: 'source-status' }, [
         el('strong', { text: state.dataLabel }),
-        state.dataMode === 'combined-live'
-          ? ` — EPA ECHO (weekly) & OSHA${state.lastBreakdown ? ` · ${state.lastBreakdown}` : ''}.`
-          : state.dataMode === 'epa-live'
-            ? ' — Official EPA records from echodata.epa.gov (updates weekly).'
-            : state.dataMode === 'osha-3layer'
-              ? ` — ${state.lastBreakdown || 'osha.gov releases & CC BY 4.0 mirrors'}.`
-              : state.dataMode === 'osha-live'
-                ? ' — Live OSHA releases from osha.gov.'
-                : ' — Uploaded local CSV file.',
+        state.liveLoading
+          ? ' — Refreshing official public records…'
+          : state.dataMode === 'combined-live'
+            ? ` — EPA ECHO (weekly) & OSHA${state.lastBreakdown ? ` · ${state.lastBreakdown}` : ''}.`
+            : state.dataMode === 'epa-live'
+              ? ' — Official EPA records from echodata.epa.gov (updates weekly).'
+              : state.dataMode === 'osha-3layer'
+                ? ` — ${state.lastBreakdown || 'osha.gov releases & CC BY 4.0 mirrors'}.`
+                : state.dataMode === 'osha-live'
+                  ? ' — Live OSHA releases from osha.gov.'
+                  : ' — Uploaded local CSV file.',
       ]),
       el('div', { class: 'source-controls' }, [
         el('select', {
           class: 'select',
           'aria-label': 'Select US state',
-          onChange: (e) => { state.liveState = e.target.value; },
+          onChange: (e) => {
+            state.liveState = e.target.value;
+            refreshActiveSource();
+          },
         }, DATA.US_STATES.map(([code, label]) =>
           el('option', { value: code, selected: state.liveState === code, text: `${code} — ${label}` })
         )),
         el('select', {
           class: 'select',
-          'aria-label': 'Minimum EPA penalty',
-          onChange: (e) => { state.liveMinPenalty = Number(e.target.value); },
+          'aria-label': 'Minimum fine threshold',
+          onChange: (e) => {
+            state.liveMinPenalty = Number(e.target.value);
+            refreshActiveSource();
+          },
         }, [
           [0, 'Any Fine'], [10000, '$10k+'], [25000, '$25k+'], [100000, '$100k+'],
         ].map(([val, label]) =>
@@ -639,30 +755,37 @@
         )),
         el('button', {
           type: 'button',
-          class: 'btn btn-primary',
-          disabled: state.liveLoading,
+          class: `btn ${state.sourceTab === 'combined' ? 'btn-primary' : 'btn-secondary'}`,
+          'aria-pressed': String(state.sourceTab === 'combined'),
           onClick: fetchLiveCombined,
-          text: state.liveLoading ? 'Loading…' : 'EPA + OSHA',
+          text: 'EPA + OSHA',
         }),
         el('button', {
           type: 'button',
-          class: 'btn btn-secondary',
-          disabled: state.liveLoading,
+          class: `btn ${state.sourceTab === 'epa' ? 'btn-primary' : 'btn-secondary'}`,
+          'aria-pressed': String(state.sourceTab === 'epa'),
           onClick: fetchLiveEpa,
           text: 'EPA Only',
         }),
         el('button', {
           type: 'button',
-          class: 'btn btn-secondary',
-          disabled: state.liveLoading,
-          onClick: () => fetchOsha3Layer('small', 25000),
+          class: `btn ${state.sourceTab === 'small' ? 'btn-primary' : 'btn-secondary'}`,
+          'aria-pressed': String(state.sourceTab === 'small'),
+          onClick: () => {
+            if (state.liveMinPenalty >= 25000) state.liveMinPenalty = 0;
+            fetchOsha3Layer('small', 25000);
+          },
           text: 'Small Fines (<$25k)',
         }),
         el('button', {
           type: 'button',
-          class: 'btn btn-secondary',
-          disabled: state.liveLoading,
-          onClick: state.oshaEnabled ? fetchLiveOsha : () => fetchOsha3Layer('all'),
+          class: `btn ${state.sourceTab === 'osha' ? 'btn-primary' : 'btn-secondary'}`,
+          'aria-pressed': String(state.sourceTab === 'osha'),
+          onClick: () => {
+            state.sourceTab = 'osha';
+            if (state.oshaEnabled) fetchLiveOsha();
+            else fetchOsha3Layer('all');
+          },
           text: 'OSHA All',
         }),
       ]),
@@ -679,40 +802,14 @@
         }),
       ]),
       el('span', {
+        id: 'lead-count-tag',
         class: 'docket-count-tag',
         text: `${filtered.length} / ${state.companies.length} RECORDS`,
       }),
     ]);
 
     // KPI strip
-    const kpi = el('section', { class: 'kpi-strip' }, [
-      el('div', { class: 'kpi-cell' }, [
-        el('div', { class: 'kpi-label', text: 'Total Active Penalties' }),
-        el('div', { class: 'kpi-value', text: fmtCurrency(totalPenalties) }),
-        el('div', { class: 'kpi-sub', text: 'Across matching records' }),
-      ]),
-      el('div', { class: 'kpi-cell' }, [
-        el('div', { class: 'kpi-label', text: 'Open Abatement Cases' }),
-        el('div', { class: 'kpi-value', text: String(openAbatements) }),
-        el('div', { class: 'kpi-sub', text: 'Active violations shown' }),
-      ]),
-      el('div', { class: 'kpi-cell' }, [
-        el('div', { class: 'kpi-label', text: 'Small/Mid OSHA (<$25K)' }),
-        el('div', {
-          class: 'kpi-value',
-          text: String(filtered.filter((c) => {
-            const p = getTotalPenalty(c);
-            return getAgencies(c).includes('OSHA') && p > 0 && p < 25000;
-          }).length),
-        }),
-        el('div', { class: 'kpi-sub', text: 'Routine & mid-tier fines' }),
-      ]),
-      el('div', { class: 'kpi-cell' }, [
-        el('div', { class: 'kpi-label', text: 'Avg. Days to Deadline' }),
-        el('div', { class: 'kpi-value', text: avgDays }),
-        el('div', { class: 'kpi-sub', text: 'Until compounding fines apply' }),
-      ]),
-    ]);
+    const kpi = buildKpiStrip(filtered);
 
     // Filter + Table Panel
     const agencySeg = el('div', { class: 'segmented', role: 'tablist' },
@@ -726,14 +823,7 @@
       )
     );
 
-    const hasActiveFilter =
-      state.filters.query !== '' ||
-      state.filters.agency !== 'ALL' ||
-      state.filters.state !== 'ALL' ||
-      state.filters.industry !== 'ALL' ||
-      state.filters.minPenalty > 0 ||
-      state.filters.urgency !== 'ALL' ||
-      state.filters.codeFilter !== '';
+    const hasActiveFilter = hasAnyTableFilter();
 
     const searchInput = el('input', {
       type: 'text',
@@ -746,6 +836,20 @@
         updateLeadTableOnly();
       },
     });
+
+    const resetSlot = el('span', { id: 'lead-reset-slot' }, [
+      hasActiveFilter
+        ? el('button', {
+            type: 'button',
+            class: 'btn-link',
+            onClick: () => {
+              resetTableFilters();
+              render();
+            },
+            text: 'Reset filters',
+          })
+        : null,
+    ]);
 
     const filterBar = el('div', { class: 'filter-bar' }, [
       el('div', { class: 'filter-row' }, [searchInput, agencySeg]),
@@ -781,10 +885,10 @@
         )),
         el('select', {
           class: 'select',
-          'aria-label': 'Filter by deadline',
+          'aria-label': 'Filter by status or severity',
           onChange: (e) => { state.filters.urgency = e.target.value; render(); },
         }, [
-          ['ALL', 'Any Deadline'], ['OVERDUE', 'Overdue'], ['DUE_15', 'Due within 15d'], ['DUE_30', 'Due within 30d'], ['ABATED', 'Abated'],
+          ['ALL', 'All Statuses'], ['OPEN', 'Open / Active'], ['ABATED', 'Abated / Closed'], ['SEVERE', 'Willful / Repeat / SNC'],
         ].map(([val, label]) =>
           el('option', { value: val, selected: state.filters.urgency === val, text: label })
         )),
@@ -796,17 +900,7 @@
               text: `Code: ${state.filters.codeFilter} ×`,
             })
           : null,
-        hasActiveFilter
-          ? el('button', {
-              type: 'button',
-              class: 'btn-link',
-              onClick: () => {
-                state.filters = { query: '', agency: 'ALL', state: 'ALL', industry: 'ALL', minPenalty: 0, urgency: 'ALL', codeFilter: '' };
-                render();
-              },
-              text: 'Reset filters',
-            })
-          : null,
+        resetSlot,
       ]),
     ]);
 
@@ -818,15 +912,15 @@
 
   function buildLeadTable(filtered) {
     if (filtered.length === 0) {
-      if (state.liveLoading && state.companies.length === 0) {
+      if (state.liveLoading) {
         return el('div', { class: 'empty-state' }, [
-          el('h3', { text: 'Fetching live records from EPA ECHO…' }),
-          el('p', { text: `Querying echodata.epa.gov for major regulated facilities in ${state.liveState}.` }),
+          el('h3', { text: `Fetching ${state.liveState} enforcement records…` }),
+          el('p', { text: 'Querying live EPA ECHO and OSHA feeds.' }),
         ]);
       }
       return el('div', { class: 'empty-state' }, [
         el('h3', { text: 'No matching violations found' }),
-        el('p', { text: 'Try adjusting your search or filter selections.' }),
+        el('p', { text: state.sourceError || 'Try adjusting your search, state, or minimum fine filter.' }),
       ]);
     }
 
@@ -928,9 +1022,35 @@
   }
 
   function updateLeadTableOnly() {
+    const filtered = getFilteredCompanies();
     const container = document.getElementById('lead-table-container');
-    if (!container) return;
-    container.replaceChildren(buildLeadTable(getFilteredCompanies()));
+    if (container) {
+      container.replaceChildren(buildLeadTable(filtered));
+    }
+    const countTag = document.getElementById('lead-count-tag');
+    if (countTag) {
+      countTag.textContent = `${filtered.length} / ${state.companies.length} RECORDS`;
+    }
+    const kpiStrip = document.getElementById('lead-kpi-strip');
+    if (kpiStrip && kpiStrip.parentNode) {
+      kpiStrip.replaceWith(buildKpiStrip(filtered));
+    }
+    const resetSlot = document.getElementById('lead-reset-slot');
+    if (resetSlot) {
+      resetSlot.replaceChildren(
+        hasAnyTableFilter()
+          ? el('button', {
+              type: 'button',
+              class: 'btn-link',
+              onClick: () => {
+                resetTableFilters();
+                render();
+              },
+              text: 'Reset filters',
+            })
+          : ''
+      );
+    }
   }
 
   function deriveCompanyDrivers(company, sortedViolations) {
@@ -1747,11 +1867,15 @@
   document.getElementById('mobile-close-btn').addEventListener('click', closeMobileSidebar);
   document.getElementById('mobile-backdrop').addEventListener('click', closeMobileSidebar);
 
-  // Check source availability & auto-load EPA ECHO + 3-layer OSHA (supports ?state=XX from SEO pages)
+  // Check source availability & auto-load EPA ECHO + 3-layer OSHA (supports ?state=XX&minPenalty=N from SEO pages)
   async function init() {
     const params = new URLSearchParams(window.location.search);
     const qsState = (params.get('state') || '').trim().toUpperCase();
     if (STATE_NAME_MAP.has(qsState)) state.liveState = qsState;
+    const qsMin = Number(params.get('minPenalty') || 0);
+    if ([0, 10000, 25000, 100000].includes(qsMin)) state.liveMinPenalty = qsMin;
+    const qsTab = (params.get('source') || '').trim().toLowerCase();
+    if (['combined', 'epa', 'small', 'osha'].includes(qsTab)) state.sourceTab = qsTab;
     render();
     try {
       const sResp = await fetch('/api/status');
@@ -1762,7 +1886,7 @@
     } catch (_e) {
       // Ignore status check error
     }
-    await fetchLiveCombined();
+    await refreshActiveSource();
   }
 
   init();

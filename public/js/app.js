@@ -20,6 +20,7 @@
     companies: [],
     selectedCompanyId: '',
     liveState: 'OH',
+    statePickerQuery: '',
     liveMinPenalty: 0,
     liveLoading: true,
     oshaEnabled: false,
@@ -43,6 +44,10 @@
     packIndustry: 'ALL',
     packMinPenalty: 5000,
     packIncludeContacts: false,
+    newRuleState: 'ALL',
+    newRuleStateQuery: '',
+    newRuleAgency: 'ALL',
+    newRuleMinPenalty: 5000,
     watchlistIds: loadStorage(WATCHLIST_KEY, []),
     alerts: loadStorage(ALERTS_KEY, [
       {
@@ -103,7 +108,7 @@
         } else if (k === 'value') {
           node.value = String(val);
         } else if (k === 'href') {
-          if (/^https?:\/\//i.test(String(val))) node.setAttribute('href', String(val));
+          if (/^(?:https?:\/\/|\/)/i.test(String(val))) node.setAttribute('href', String(val));
         } else {
           node.setAttribute(k, String(val));
         }
@@ -714,80 +719,123 @@
       .sort((a, b) => a[1].localeCompare(b[1]));
     const industryOptions = Array.from(new Set(state.companies.map((c) => c.industry))).sort();
 
-    // Source bar — clean reactive production controls (EPA ECHO + 3-layer zero-key OSHA)
+    function buildLiveStateButtons() {
+      const sq = state.statePickerQuery.trim().toLowerCase();
+      const matches = DATA.US_STATES.filter(([code, label]) =>
+        !sq || code.toLowerCase().includes(sq) || label.toLowerCase().includes(sq)
+      );
+      if (matches.length === 0) {
+        return [el('span', { class: 'docket-note', text: `No state matching "${state.statePickerQuery}"` })];
+      }
+      return matches.map(([code, label]) =>
+        el('button', {
+          type: 'button',
+          class: `inline-chip${state.liveState === code ? ' active' : ''}`,
+          'aria-pressed': String(state.liveState === code),
+          onClick: () => {
+            if (state.liveState === code) return;
+            state.liveState = code;
+            refreshActiveSource();
+          },
+          text: `${code} · ${label}`,
+        })
+      );
+    }
+
+    const liveStateRail = el('div', { id: 'live-state-rail', class: 'inline-rail' }, buildLiveStateButtons());
+    requestAnimationFrame(() => {
+      const rail = document.getElementById('live-state-rail');
+      const activeBtn = rail && rail.querySelector('.inline-chip.active');
+      if (rail && activeBtn) {
+        rail.scrollLeft = Math.max(0, activeBtn.offsetLeft - rail.clientWidth / 2 + activeBtn.offsetWidth / 2);
+      }
+    });
+
+    // Source bar — 100% inline reactive controls (zero dropdown popups)
     const sourceBar = el('section', { class: 'source-bar' }, [
-      el('div', { class: 'source-status' }, [
-        el('strong', { text: state.dataLabel }),
-        state.liveLoading
-          ? ' — Refreshing official public records…'
-          : state.dataMode === 'combined-live'
-            ? ` — EPA ECHO (weekly) & OSHA${state.lastBreakdown ? ` · ${state.lastBreakdown}` : ''}.`
-            : state.dataMode === 'epa-live'
-              ? ' — Official EPA records from echodata.epa.gov (updates weekly).'
-              : state.dataMode === 'osha-3layer'
-                ? ` — ${state.lastBreakdown || 'osha.gov releases & CC BY 4.0 mirrors'}.`
-                : state.dataMode === 'osha-live'
-                  ? ' — Live OSHA releases from osha.gov.'
-                  : ' — Uploaded local CSV file.',
+      el('div', { class: 'source-top-row' }, [
+        el('div', { class: 'source-status' }, [
+          el('strong', { text: state.dataLabel }),
+          state.liveLoading
+            ? ' — Refreshing official public records…'
+            : state.dataMode === 'combined-live'
+              ? ` — EPA ECHO (weekly) & OSHA${state.lastBreakdown ? ` · ${state.lastBreakdown}` : ''}.`
+              : state.dataMode === 'epa-live'
+                ? ' — Official EPA records from echodata.epa.gov (updates weekly).'
+                : state.dataMode === 'osha-3layer'
+                  ? ` — ${state.lastBreakdown || 'osha.gov releases & CC BY 4.0 mirrors'}.`
+                  : state.dataMode === 'osha-live'
+                    ? ' — Live OSHA releases from osha.gov.'
+                    : ' — Uploaded local CSV file.',
+        ]),
+        el('div', { class: 'source-controls' }, [
+          el('div', { class: 'segmented', role: 'group', 'aria-label': 'Minimum fine threshold' },
+            [[0, 'Any Fine'], [10000, '$10k+'], [25000, '$25k+'], [100000, '$100k+']].map(([val, label]) =>
+              el('button', {
+                type: 'button',
+                class: `seg-btn${state.liveMinPenalty === val ? ' active' : ''}`,
+                'aria-pressed': String(state.liveMinPenalty === val),
+                onClick: () => {
+                  if (state.liveMinPenalty === val) return;
+                  state.liveMinPenalty = val;
+                  refreshActiveSource();
+                },
+                text: label,
+              })
+            )
+          ),
+          el('button', {
+            type: 'button',
+            class: `btn ${state.sourceTab === 'combined' ? 'btn-primary' : 'btn-secondary'}`,
+            'aria-pressed': String(state.sourceTab === 'combined'),
+            onClick: fetchLiveCombined,
+            text: 'EPA + OSHA',
+          }),
+          el('button', {
+            type: 'button',
+            class: `btn ${state.sourceTab === 'epa' ? 'btn-primary' : 'btn-secondary'}`,
+            'aria-pressed': String(state.sourceTab === 'epa'),
+            onClick: fetchLiveEpa,
+            text: 'EPA Only',
+          }),
+          el('button', {
+            type: 'button',
+            class: `btn ${state.sourceTab === 'small' ? 'btn-primary' : 'btn-secondary'}`,
+            'aria-pressed': String(state.sourceTab === 'small'),
+            onClick: () => {
+              if (state.liveMinPenalty >= 25000) state.liveMinPenalty = 0;
+              fetchOsha3Layer('small', 25000);
+            },
+            text: 'Small Fines (<$25k)',
+          }),
+          el('button', {
+            type: 'button',
+            class: `btn ${state.sourceTab === 'osha' ? 'btn-primary' : 'btn-secondary'}`,
+            'aria-pressed': String(state.sourceTab === 'osha'),
+            onClick: () => {
+              state.sourceTab = 'osha';
+              if (state.oshaEnabled) fetchLiveOsha();
+              else fetchOsha3Layer('all');
+            },
+            text: 'OSHA All',
+          }),
+        ]),
       ]),
-      el('div', { class: 'source-controls' }, [
-        el('select', {
-          class: 'select',
-          'aria-label': 'Select US state',
-          onChange: (e) => {
-            state.liveState = e.target.value;
-            refreshActiveSource();
+      el('div', { class: 'inline-filter-row' }, [
+        el('span', { class: 'inline-filter-label', text: `State (${state.liveState})` }),
+        el('input', {
+          type: 'text',
+          class: 'input state-find-input',
+          value: state.statePickerQuery,
+          placeholder: 'Filter state (TX, OH)…',
+          'aria-label': 'Filter US state buttons',
+          onInput: (e) => {
+            state.statePickerQuery = e.target.value;
+            const rail = document.getElementById('live-state-rail');
+            if (rail) rail.replaceChildren(...buildLiveStateButtons());
           },
-        }, DATA.US_STATES.map(([code, label]) =>
-          el('option', { value: code, selected: state.liveState === code, text: `${code} — ${label}` })
-        )),
-        el('select', {
-          class: 'select',
-          'aria-label': 'Minimum fine threshold',
-          onChange: (e) => {
-            state.liveMinPenalty = Number(e.target.value);
-            refreshActiveSource();
-          },
-        }, [
-          [0, 'Any Fine'], [10000, '$10k+'], [25000, '$25k+'], [100000, '$100k+'],
-        ].map(([val, label]) =>
-          el('option', { value: val, selected: state.liveMinPenalty === val, text: label })
-        )),
-        el('button', {
-          type: 'button',
-          class: `btn ${state.sourceTab === 'combined' ? 'btn-primary' : 'btn-secondary'}`,
-          'aria-pressed': String(state.sourceTab === 'combined'),
-          onClick: fetchLiveCombined,
-          text: 'EPA + OSHA',
         }),
-        el('button', {
-          type: 'button',
-          class: `btn ${state.sourceTab === 'epa' ? 'btn-primary' : 'btn-secondary'}`,
-          'aria-pressed': String(state.sourceTab === 'epa'),
-          onClick: fetchLiveEpa,
-          text: 'EPA Only',
-        }),
-        el('button', {
-          type: 'button',
-          class: `btn ${state.sourceTab === 'small' ? 'btn-primary' : 'btn-secondary'}`,
-          'aria-pressed': String(state.sourceTab === 'small'),
-          onClick: () => {
-            if (state.liveMinPenalty >= 25000) state.liveMinPenalty = 0;
-            fetchOsha3Layer('small', 25000);
-          },
-          text: 'Small Fines (<$25k)',
-        }),
-        el('button', {
-          type: 'button',
-          class: `btn ${state.sourceTab === 'osha' ? 'btn-primary' : 'btn-secondary'}`,
-          'aria-pressed': String(state.sourceTab === 'osha'),
-          onClick: () => {
-            state.sourceTab = 'osha';
-            if (state.oshaEnabled) fetchLiveOsha();
-            else fetchOsha3Layer('all');
-          },
-          text: 'OSHA All',
-        }),
+        liveStateRail,
       ]),
       state.sourceError ? el('p', { class: 'source-error', text: state.sourceError }) : null,
     ]);
@@ -851,47 +899,35 @@
         : null,
     ]);
 
+    const tableMinPenSeg = el('div', { class: 'segmented', role: 'group', 'aria-label': 'Minimum penalty' },
+      [[0, 'Any $'], [15000, '$15k+'], [40000, '$40k+'], [100000, '$100k+']].map(([val, label]) =>
+        el('button', {
+          type: 'button',
+          class: `seg-btn${state.filters.minPenalty === val ? ' active' : ''}`,
+          'aria-pressed': String(state.filters.minPenalty === val),
+          onClick: () => { state.filters.minPenalty = val; render(); },
+          text: label,
+        })
+      )
+    );
+
+    const statusSeg = el('div', { class: 'segmented', role: 'group', 'aria-label': 'Filter by status or severity' },
+      [['ALL', 'All Statuses'], ['OPEN', 'Open'], ['ABATED', 'Abated'], ['SEVERE', 'Willful / Repeat / SNC']].map(([val, label]) =>
+        el('button', {
+          type: 'button',
+          class: `seg-btn${state.filters.urgency === val ? ' active' : ''}`,
+          'aria-pressed': String(state.filters.urgency === val),
+          onClick: () => { state.filters.urgency = val; render(); },
+          text: label,
+        })
+      )
+    );
+
     const filterBar = el('div', { class: 'filter-bar' }, [
       el('div', { class: 'filter-row' }, [searchInput, agencySeg]),
       el('div', { class: 'filter-group' }, [
-        el('select', {
-          class: 'select',
-          'aria-label': 'Filter by state',
-          onChange: (e) => { state.filters.state = e.target.value; render(); },
-        }, [
-          el('option', { value: 'ALL', selected: state.filters.state === 'ALL', text: 'All States' }),
-          ...stateOptions.map(([code, name]) =>
-            el('option', { value: code, selected: state.filters.state === code, text: `${name} (${code})` })
-          ),
-        ]),
-        el('select', {
-          class: 'select',
-          'aria-label': 'Filter by industry',
-          onChange: (e) => { state.filters.industry = e.target.value; render(); },
-        }, [
-          el('option', { value: 'ALL', selected: state.filters.industry === 'ALL', text: 'All Industries' }),
-          ...industryOptions.map((ind) =>
-            el('option', { value: ind, selected: state.filters.industry === ind, text: ind })
-          ),
-        ]),
-        el('select', {
-          class: 'select',
-          'aria-label': 'Minimum penalty',
-          onChange: (e) => { state.filters.minPenalty = Number(e.target.value); render(); },
-        }, [
-          [0, 'Any Penalty'], [15000, '$15,000+'], [40000, '$40,000+'], [75000, '$75,000+'], [100000, '$100,000+'],
-        ].map(([val, label]) =>
-          el('option', { value: val, selected: state.filters.minPenalty === val, text: label })
-        )),
-        el('select', {
-          class: 'select',
-          'aria-label': 'Filter by status or severity',
-          onChange: (e) => { state.filters.urgency = e.target.value; render(); },
-        }, [
-          ['ALL', 'All Statuses'], ['OPEN', 'Open / Active'], ['ABATED', 'Abated / Closed'], ['SEVERE', 'Willful / Repeat / SNC'],
-        ].map(([val, label]) =>
-          el('option', { value: val, selected: state.filters.urgency === val, text: label })
-        )),
+        statusSeg,
+        tableMinPenSeg,
         state.filters.codeFilter
           ? el('button', {
               type: 'button',
@@ -902,6 +938,48 @@
           : null,
         resetSlot,
       ]),
+      stateOptions.length > 1
+        ? el('div', { class: 'inline-filter-row' }, [
+            el('span', { class: 'inline-filter-label', text: 'States' }),
+            el('div', { class: 'inline-rail', role: 'group', 'aria-label': 'Filter table by state' }, [
+              el('button', {
+                type: 'button',
+                class: `inline-chip${state.filters.state === 'ALL' ? ' active' : ''}`,
+                onClick: () => { state.filters.state = 'ALL'; render(); },
+                text: 'All States',
+              }),
+              ...stateOptions.map(([code, name]) =>
+                el('button', {
+                  type: 'button',
+                  class: `inline-chip${state.filters.state === code ? ' active' : ''}`,
+                  onClick: () => { state.filters.state = state.filters.state === code ? 'ALL' : code; render(); },
+                  text: `${code} · ${name}`,
+                })
+              ),
+            ]),
+          ])
+        : null,
+      industryOptions.length > 1
+        ? el('div', { class: 'inline-filter-row' }, [
+            el('span', { class: 'inline-filter-label', text: 'Industry' }),
+            el('div', { class: 'inline-rail', role: 'group', 'aria-label': 'Filter table by industry' }, [
+              el('button', {
+                type: 'button',
+                class: `inline-chip${state.filters.industry === 'ALL' ? ' active' : ''}`,
+                onClick: () => { state.filters.industry = 'ALL'; render(); },
+                text: 'All Industries',
+              }),
+              ...industryOptions.map((ind) =>
+                el('button', {
+                  type: 'button',
+                  class: `inline-chip${state.filters.industry === ind ? ' active' : ''}`,
+                  onClick: () => { state.filters.industry = state.filters.industry === ind ? 'ALL' : ind; render(); },
+                  text: ind,
+                })
+              ),
+            ]),
+          ])
+        : null,
     ]);
 
     const tableContainer = el('div', { id: 'lead-table-container' }, buildLeadTable(filtered));
@@ -1543,28 +1621,51 @@
         minPenalty: state.packMinPenalty,
       });
 
-      const packPanel = el('section', { class: 'panel panel-pad', style: 'display:flex;flex-direction:column;gap:20px;' }, [
-        el('div', { class: 'info-grid-3' }, [
-          el('div', {}, [
-            el('label', { class: 'field-label', text: 'State Hub' }),
-            el('select', { class: 'select', style: 'width:100%;', onChange: (e) => { state.packState = e.target.value; render(); } }, [
-              el('option', { value: 'ALL', selected: state.packState === 'ALL', text: 'All States' }),
-              ...stList.map(([c, n]) => el('option', { value: c, selected: state.packState === c, text: `${n} (${c})` })),
-            ]),
+      const packPanel = el('section', { class: 'panel panel-pad', style: 'display:flex;flex-direction:column;gap:16px;' }, [
+        el('div', {}, [
+          el('label', { class: 'field-label', text: 'State Hub' }),
+          el('div', { class: 'inline-rail', role: 'group', 'aria-label': 'Pack state hub' }, [
+            el('button', {
+              type: 'button',
+              class: `inline-chip${state.packState === 'ALL' ? ' active' : ''}`,
+              onClick: () => { state.packState = 'ALL'; render(); },
+              text: 'All States',
+            }),
+            ...stList.map(([c, n]) => el('button', {
+              type: 'button',
+              class: `inline-chip${state.packState === c ? ' active' : ''}`,
+              onClick: () => { state.packState = c; render(); },
+              text: `${c} · ${n}`,
+            })),
           ]),
-          el('div', {}, [
-            el('label', { class: 'field-label', text: 'Industry' }),
-            el('select', { class: 'select', style: 'width:100%;', onChange: (e) => { state.packIndustry = e.target.value; render(); } }, [
-              el('option', { value: 'ALL', selected: state.packIndustry === 'ALL', text: 'All Industries' }),
-              ...indList.map((ind) => el('option', { value: ind, selected: state.packIndustry === ind, text: ind })),
-            ]),
+        ]),
+        el('div', {}, [
+          el('label', { class: 'field-label', text: 'Industry' }),
+          el('div', { class: 'inline-rail', role: 'group', 'aria-label': 'Pack industry' }, [
+            el('button', {
+              type: 'button',
+              class: `inline-chip${state.packIndustry === 'ALL' ? ' active' : ''}`,
+              onClick: () => { state.packIndustry = 'ALL'; render(); },
+              text: 'All Industries',
+            }),
+            ...indList.map((ind) => el('button', {
+              type: 'button',
+              class: `inline-chip${state.packIndustry === ind ? ' active' : ''}`,
+              onClick: () => { state.packIndustry = ind; render(); },
+              text: ind,
+            })),
           ]),
-          el('div', {}, [
-            el('label', { class: 'field-label', text: 'Minimum Penalty' }),
-            el('select', { class: 'select', style: 'width:100%;', onChange: (e) => { state.packMinPenalty = Number(e.target.value); render(); } }, [
-              [0, 'Any Amount'], [5000, '$5,000+'], [15000, '$15,000+'], [40000, '$40,000+'],
-            ].map(([v, l]) => el('option', { value: v, selected: state.packMinPenalty === v, text: l }))),
-          ]),
+        ]),
+        el('div', {}, [
+          el('label', { class: 'field-label', text: 'Minimum Penalty' }),
+          el('div', { class: 'segmented', role: 'group', 'aria-label': 'Pack minimum penalty' }, [
+            [0, 'Any Amount'], [5000, '$5,000+'], [15000, '$15,000+'], [40000, '$40,000+'],
+          ].map(([v, l]) => el('button', {
+            type: 'button',
+            class: `seg-btn${state.packMinPenalty === v ? ' active' : ''}`,
+            onClick: () => { state.packMinPenalty = v; render(); },
+            text: l,
+          }))),
         ]),
         el('div', { class: 'docket-divider-top', style: 'padding-top:16px;align-items:center;' }, [
           el('div', {}, [
@@ -1584,20 +1685,19 @@
     }
 
     const nameIn = el('input', { type: 'text', class: 'input', placeholder: 'e.g., Texas Manufacturing $25k+' });
-    const emailIn = el('input', { type: 'email', class: 'input', value: 'ops-team@example.com', required: true });
-    const stateSel = el('select', { class: 'select' }, [
-      el('option', { value: 'ALL', text: 'All States' }),
-      ...DATA.US_STATES.map(([c, n]) => el('option', { value: c, text: `${c} — ${n}` })),
-    ]);
-    const agSel = el('select', { class: 'select' }, [
-      el('option', { value: 'ALL', text: 'All Agencies' }),
-      el('option', { value: 'OSHA', text: 'OSHA Only' }),
-      el('option', { value: 'EPA', text: 'EPA Only' }),
-      el('option', { value: 'BOTH', text: 'Both OSHA + EPA' }),
-    ]);
-    const penSel = el('select', { class: 'select' }, [
-      [5000, '$5,000+'], [15000, '$15,000+'], [40000, '$40,000+'], [75000, '$75,000+'],
-    ].map(([v, l]) => el('option', { value: v, text: l })));
+    const buildNewRuleStateButtons = () => {
+      const nsq = state.newRuleStateQuery.trim().toLowerCase();
+      const base = [['ALL', 'All States'], ...DATA.US_STATES];
+      const matches = base.filter(([code, label]) =>
+        !nsq || code.toLowerCase().includes(nsq) || label.toLowerCase().includes(nsq)
+      );
+      return matches.map(([c, n]) => el('button', {
+        type: 'button',
+        class: `inline-chip${state.newRuleState === c ? ' active' : ''}`,
+        onClick: () => { state.newRuleState = c; render(); },
+        text: c === 'ALL' ? 'All States' : `${c} · ${n}`,
+      }));
+    };
 
     const form = el('form', {
       class: 'panel panel-pad form-stack',
@@ -1605,12 +1705,12 @@
         e.preventDefault();
         const rule = {
           id: `al-${Date.now()}`,
-          name: nameIn.value.trim() || `${stateSel.value} ${agSel.value} ${fmtCurrency(penSel.value)}+`,
+          name: nameIn.value.trim() || `${state.newRuleState} ${state.newRuleAgency} ${fmtCurrency(state.newRuleMinPenalty)}+`,
           email: '',
-          state: stateSel.value,
+          state: state.newRuleState,
           industry: 'ALL',
-          agency: agSel.value,
-          minPenalty: Number(penSel.value),
+          agency: state.newRuleAgency,
+          minPenalty: state.newRuleMinPenalty,
           active: true,
         };
         state.alerts = [rule, ...state.alerts];
@@ -1621,11 +1721,45 @@
     }, [
       el('h2', { class: 'panel-title', text: 'Save a Custom Filter' }),
       el('div', {}, [el('label', { class: 'field-label', text: 'Filter Name' }), nameIn]),
-      el('div', { class: 'form-two' }, [
-        el('div', {}, [el('label', { class: 'field-label', text: 'State' }), stateSel]),
-        el('div', {}, [el('label', { class: 'field-label', text: 'Agency' }), agSel]),
+      el('div', {}, [
+        el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;' }, [
+          el('label', { class: 'field-label', style: 'margin-bottom:0;', text: `State (${state.newRuleState})` }),
+          el('input', {
+            type: 'text',
+            class: 'input state-find-input',
+            value: state.newRuleStateQuery,
+            placeholder: 'Find state…',
+            onInput: (e) => {
+              state.newRuleStateQuery = e.target.value;
+              const rail = document.getElementById('rule-state-rail');
+              if (rail) rail.replaceChildren(...buildNewRuleStateButtons());
+            },
+          }),
+        ]),
+        el('div', { id: 'rule-state-rail', class: 'inline-rail' }, buildNewRuleStateButtons()),
       ]),
-      el('div', {}, [el('label', { class: 'field-label', text: 'Minimum Penalty' }), penSel]),
+      el('div', {}, [
+        el('label', { class: 'field-label', text: 'Agency' }),
+        el('div', { class: 'segmented' }, [
+          ['ALL', 'All'], ['OSHA', 'OSHA'], ['EPA', 'EPA'], ['BOTH', 'Both'],
+        ].map(([val, label]) => el('button', {
+          type: 'button',
+          class: `seg-btn${state.newRuleAgency === val ? ' active' : ''}`,
+          onClick: () => { state.newRuleAgency = val; render(); },
+          text: label,
+        }))),
+      ]),
+      el('div', {}, [
+        el('label', { class: 'field-label', text: 'Minimum Penalty' }),
+        el('div', { class: 'segmented' }, [
+          [5000, '$5,000+'], [15000, '$15,000+'], [40000, '$40,000+'], [75000, '$75,000+'],
+        ].map(([v, l]) => el('button', {
+          type: 'button',
+          class: `seg-btn${state.newRuleMinPenalty === v ? ' active' : ''}`,
+          onClick: () => { state.newRuleMinPenalty = v; render(); },
+          text: l,
+        }))),
+      ]),
       el('button', { type: 'submit', class: 'btn btn-primary', text: 'Save Filter on Device' }),
     ]);
 

@@ -1670,8 +1670,8 @@ function getSnapshotEpaProfiles() {
       if (p.slug && !bySlug.has(p.slug)) bySlug.set(p.slug, p);
     }
   }
-  for (const [key, entry] of epaStateCache.entries()) {
-    if (!key.endsWith(':0:25') || !Array.isArray(entry.records)) continue;
+  for (const entry of epaStateCache.values()) {
+    if (!Array.isArray(entry.records)) continue;
     for (const p of entry.records) {
       if (p.slug && !bySlug.has(p.slug)) bySlug.set(p.slug, p);
     }
@@ -1714,6 +1714,33 @@ async function getSitemapCompanies(signal) {
   return Array.from(bySlug.values()).slice(0, 650);
 }
 
+async function fetchEpaFacilityByFrs(regId, fallbackState, signal) {
+  const cleanId = String(regId || '').replace(/[^0-9]/g, '');
+  if (!cleanId) return null;
+  const searchUrl = new URL('https://echodata.epa.gov/echo/echo_rest_services.get_facilities');
+  searchUrl.searchParams.set('output', 'JSON');
+  searchUrl.searchParams.set('p_frs', cleanId);
+  const initResp = await fetch(searchUrl.toString(), { signal, headers: { Accept: 'application/json' } });
+  if (!initResp.ok) return null;
+  const initJson = await initResp.json();
+  const qid = initJson?.Results?.QueryID;
+  if (!qid) return null;
+
+  const qidUrl = new URL('https://echodata.epa.gov/echo/echo_rest_services.get_qid');
+  qidUrl.searchParams.set('output', 'JSON');
+  qidUrl.searchParams.set('qid', String(qid));
+  qidUrl.searchParams.set('pageno', '1');
+  qidUrl.searchParams.set('responseset', '5');
+  qidUrl.searchParams.set('qcolumns', EPA_QCOLUMNS);
+  const pageResp = await fetch(qidUrl.toString(), { signal, headers: { Accept: 'application/json' } });
+  if (!pageResp.ok) return null;
+  const pageJson = await pageResp.json();
+  const fac = Array.isArray(pageJson?.Results?.Facilities) ? pageJson.Results.Facilities[0] : null;
+  if (!fac) return null;
+  const st = String(fac.FacState || fallbackState || 'US').trim().toUpperCase();
+  return mapEpaFacilityToProfile(fac, st);
+}
+
 async function findCompanyBySlug(targetSlug, signal) {
   const cleanSlug = String(targetSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
   if (!cleanSlug) return null;
@@ -1743,7 +1770,24 @@ async function findCompanyBySlug(targetSlug, signal) {
     ...(smRes.status === 'fulfilled' ? smRes.value : []),
     ...(newsRes.status === 'fulfilled' ? newsRes.value.records || [] : []),
   ];
-  return loadedPool.find((c) => c.slug === cleanSlug) || null;
+  const oshaHit = loadedPool.find((c) => c.slug === cleanSlug);
+  if (oshaHit) return oshaHit;
+
+  // 4. Live EPA FRS Registry ID lookup for any state facility clicked from the homepage
+  const frsMatch = cleanSlug.match(/-([a-z]{2})-(\d{10,14})$/);
+  if (frsMatch) {
+    const stUpper = frsMatch[1].toUpperCase();
+    const regId = frsMatch[2];
+    const directEpa = await fetchEpaFacilityByFrs(regId, stUpper, signal).catch(() => null);
+    if (directEpa) return directEpa;
+    if (ALLOWED_STATES.has(stUpper)) {
+      const stList = await fetchEpaFacilitiesForState(stUpper, 0, 25, signal).catch(() => []);
+      const hit = stList.find((c) => c.slug === cleanSlug || c.registryId === regId);
+      if (hit) return hit;
+    }
+  }
+
+  return null;
 }
 
 app.get('/robots.txt', (req, res) => {
@@ -2697,7 +2741,6 @@ app.get('/company/:slug', async (req, res) => {
               ${topV.severity ? `<span class="stamp stamp-serious">${escapeHtml(topV.severity)}</span>` : ''}
             </div>
             <h1 class="page-title">${escapeHtml(company.name)} — ${escapeHtml(locText)} ${escapeHtml(agencyLabel)} Record</h1>
-            <p class="page-subtitle" style="margin-top:8px;">${escapeHtml(company.overview)}</p>
           </div>
           <div class="profile-side">
             <div>
@@ -2717,8 +2760,7 @@ app.get('/company/:slug', async (req, res) => {
         <div class="kpi-cell"><div class="kpi-label">Latest Filing</div><div class="kpi-value mono" style="font-size:18px;">${escapeHtml(topV.issuedDate || 'N/A')}</div><div class="kpi-sub">${escapeHtml(locText)}</div></div>
       </section>
       <section class="panel panel-pad">
-        <h2 class="panel-title">Official Government Database Record</h2>
-        <p class="panel-desc" style="margin-bottom:12px;">Exact fields retrieved from ${isEpa ? 'US EPA ECHO & Detailed Facility Report (echodata.epa.gov)' : 'US DOL OSHA inspection & citation records'}.</p>
+        <h2 class="panel-title" style="margin-bottom:12px;">Official Government Database Record</h2>
         ${govLedgerHtml}
         ${oshaStandardsHtml}
       </section>

@@ -1024,12 +1024,24 @@
       return el('tr', {
         class: 'clickable',
         onClick: () => {
-          state.selectedCompanyId = c.id;
-          navigate('profile');
+          if (c.slug) {
+            window.location.href = `/company/${c.slug}`;
+          } else {
+            state.selectedCompanyId = c.id;
+            navigate('profile');
+          }
         },
       }, [
         el('td', {}, [
-          el('div', { class: 'cell-title', text: c.name }),
+          el('div', { class: 'cell-title' }, [
+            c.slug
+              ? el('a', {
+                  href: `/company/${c.slug}`,
+                  onClick: (e) => e.stopPropagation(),
+                  text: c.name,
+                })
+              : document.createTextNode(c.name),
+          ]),
           el('div', { class: 'cell-sub', text: urgent.plainEnglishSummary }),
         ]),
         el('td', {}, [
@@ -1301,14 +1313,6 @@
             onClick: () => exportCsv([company], `penaltyindex-${company.id}.csv`, false),
             text: 'Export Company CSV',
           }),
-          company.slug
-            ? el('a', {
-                href: `/company/${company.slug}`,
-                class: 'btn btn-secondary',
-                style: 'text-decoration:none;text-align:center;',
-                text: 'Open Public Docket Page →',
-              })
-            : null,
         ]),
       ]),
     ]);
@@ -2018,13 +2022,20 @@
                 const pen = getTotalPenalty(c);
                 return el('div', { class: 'alert-match-row' }, [
                   el('div', { style: 'display:flex;justify-content:space-between;gap:12px;' }, [
-                    el('button', {
-                      type: 'button',
-                      class: 'btn-link',
-                      style: 'font-size:14px;',
-                      onClick: () => { state.selectedCompanyId = c.id; navigate('profile'); },
-                      text: c.name,
-                    }),
+                    c.slug
+                      ? el('a', {
+                          href: `/company/${c.slug}`,
+                          class: 'btn-link',
+                          style: 'font-size:14px;',
+                          text: c.name,
+                        })
+                      : el('button', {
+                          type: 'button',
+                          class: 'btn-link',
+                          style: 'font-size:14px;',
+                          onClick: () => { state.selectedCompanyId = c.id; navigate('profile'); },
+                          text: c.name,
+                        }),
                     el('span', { class: `penalty-val${pen >= 100000 ? ' penalty-major' : ''}`, text: fmtCurrency(pen) }),
                   ]),
                   el('div', { class: 'docket-note mono', style: 'margin-top:3px;', text: `${c.city ? `${c.city}, ` : ''}${c.state} · ${getAgencies(c).join(' + ')} · ${c.industry}` }),

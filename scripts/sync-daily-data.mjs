@@ -81,7 +81,7 @@ function parseCsvRows(text) {
 }
 
 const MAX_NATIONAL_EPA = 2500;
-const MAX_PER_STATE_EPA = 40;
+const MAX_PER_STATE_EPA = 45;
 const MAX_OSHA_NEWS = 150;
 
 function parseFacilityDateScore(f) {
@@ -90,30 +90,89 @@ function parseFacilityDateScore(f) {
   return m ? Number(`${m[3]}${m[1]}${m[2]}`) : 0;
 }
 
-async function syncEpaEcho(prevSnapshot, signal) {
+async function fetchEpaSweep({ majOnly, penFilter, pages, pageSize }, signal) {
   const searchUrl = new URL('https://echodata.epa.gov/echo/echo_rest_services.get_facilities');
   searchUrl.searchParams.set('output', 'JSON');
   searchUrl.searchParams.set('p_act', 'Y');
-  searchUrl.searchParams.set('p_maj', 'Y');
-  searchUrl.searchParams.set('p_pen', 'gt5000');
+  if (majOnly) searchUrl.searchParams.set('p_maj', 'Y');
+  if (penFilter) searchUrl.searchParams.set('p_pen', penFilter);
 
   const initResp = await fetch(searchUrl.toString(), { signal, headers: { Accept: 'application/json' } });
-  if (!initResp.ok) throw new Error(`EPA ECHO init HTTP ${initResp.status}`);
+  if (!initResp.ok) throw new Error(`EPA ECHO init (${penFilter || 'ALL'}) HTTP ${initResp.status}`);
   const initJson = await initResp.json();
   const qid = initJson?.Results?.QueryID;
   if (!qid) throw new Error('EPA ECHO returned no QueryID');
 
-  const qidUrl = new URL('https://echodata.epa.gov/echo/echo_rest_services.get_qid');
-  qidUrl.searchParams.set('output', 'JSON');
-  qidUrl.searchParams.set('qid', String(qid));
-  qidUrl.searchParams.set('pageno', '1');
-  qidUrl.searchParams.set('responseset', '1000');
-  qidUrl.searchParams.set('qcolumns', EPA_QCOLUMNS);
+  const collected = [];
+  for (const pageno of pages) {
+    const qidUrl = new URL('https://echodata.epa.gov/echo/echo_rest_services.get_qid');
+    qidUrl.searchParams.set('output', 'JSON');
+    qidUrl.searchParams.set('qid', String(qid));
+    qidUrl.searchParams.set('pageno', String(pageno));
+    qidUrl.searchParams.set('responseset', String(pageSize));
+    qidUrl.searchParams.set('qcolumns', EPA_QCOLUMNS);
 
-  const pageResp = await fetch(qidUrl.toString(), { signal, headers: { Accept: 'application/json' } });
-  if (!pageResp.ok) throw new Error(`EPA ECHO qid HTTP ${pageResp.status}`);
-  const pageJson = await pageResp.json();
-  const raw = Array.isArray(pageJson?.Results?.Facilities) ? pageJson.Results.Facilities : [];
+    const pageResp = await fetch(qidUrl.toString(), { signal, headers: { Accept: 'application/json' } });
+    if (!pageResp.ok) break;
+    const pageJson = await pageResp.json();
+    const rows = Array.isArray(pageJson?.Results?.Facilities) ? pageJson.Results.Facilities : [];
+    if (rows.length === 0) break;
+    collected.push(...rows);
+    if (rows.length < pageSize) break;
+  }
+  return collected;
+}
+
+function selectBalancedStateSlice(list) {
+  const big = list
+    .filter((f) => parseUsd(f.FacTotalPenalties) >= 50000)
+    .sort((a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties));
+  const mid = list
+    .filter((f) => {
+      const p = parseUsd(f.FacTotalPenalties);
+      return p >= 10000 && p < 50000;
+    })
+    .sort((a, b) => parseFacilityDateScore(b) - parseFacilityDateScore(a) || parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties));
+  const small = list
+    .filter((f) => {
+      const p = parseUsd(f.FacTotalPenalties);
+      return p > 0 && p < 10000;
+    })
+    .sort((a, b) => parseFacilityDateScore(b) - parseFacilityDateScore(a) || parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties));
+
+  const picked = new Map();
+  const take = (arr, limit) => {
+    for (const f of arr) {
+      if (picked.size >= MAX_PER_STATE_EPA) break;
+      const id = String(f.RegistryID || '').trim();
+      if (!id || picked.has(id)) continue;
+      picked.set(id, f);
+      if (--limit <= 0) break;
+    }
+  };
+
+  take(big, 20);
+  take(mid, 15);
+  take(small, 10);
+
+  if (picked.size < MAX_PER_STATE_EPA) {
+    take([...big, ...mid, ...small], MAX_PER_STATE_EPA - picked.size);
+  }
+  return Array.from(picked.values()).sort((a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties));
+}
+
+async function syncEpaEcho(prevSnapshot, signal) {
+  const daySeed = Math.floor(Date.now() / (24 * 60 * 60 * 1000));
+  const rotatingSmallPage = (daySeed % 20) + 1;
+
+  // Sweep 1: all active major facilities > $10,000 (captures 100% of major big/midsize fines across all 50 states)
+  // Sweep 2: rotating active GT0 facilities including non-major small & midsize fines ($1 - $10,000+)
+  const [majorRows, smallMidRows] = await Promise.all([
+    fetchEpaSweep({ majOnly: true, penFilter: 'GT10000', pages: [1, 2, 3], pageSize: 5000 }, signal),
+    fetchEpaSweep({ majOnly: false, penFilter: 'GT0', pages: [rotatingSmallPage], pageSize: 1500 }, signal),
+  ]);
+
+  const raw = [...majorRows, ...smallMidRows];
 
   // Capped merge: seed from previously archived facilities, then upsert fresh EPA records by RegistryID
   const mergedById = new Map();
@@ -146,12 +205,10 @@ async function syncEpaEcho(prevSnapshot, signal) {
   }
 
   for (const st of Object.keys(byState)) {
-    byState[st] = byState[st]
-      .sort((a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties) || parseFacilityDateScore(b) - parseFacilityDateScore(a))
-      .slice(0, MAX_PER_STATE_EPA);
+    byState[st] = selectBalancedStateSlice(byState[st]);
   }
 
-  // Keep every state's top slice + highest/most-recent nationwide up to MAX_NATIONAL_EPA
+  // Keep every state's balanced slice first, then fill up to MAX_NATIONAL_EPA across big, midsize, and small tiers
   const cappedPool = new Map();
   for (const stList of Object.values(byState)) {
     for (const f of stList) {
@@ -160,23 +217,57 @@ async function syncEpaEcho(prevSnapshot, signal) {
     }
   }
 
-  const sortedAll = Array.from(mergedById.values()).sort(
-    (a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties) || parseFacilityDateScore(b) - parseFacilityDateScore(a)
-  );
-  for (const f of sortedAll) {
-    if (cappedPool.size >= MAX_NATIONAL_EPA) break;
-    const id = String(f.RegistryID || '').trim();
-    if (id && !cappedPool.has(id)) cappedPool.set(id, f);
-  }
+  const allMerged = Array.from(mergedById.values());
+  const bigAll = allMerged
+    .filter((f) => parseUsd(f.FacTotalPenalties) >= 50000)
+    .sort((a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties));
+  const midAll = allMerged
+    .filter((f) => {
+      const p = parseUsd(f.FacTotalPenalties);
+      return p >= 10000 && p < 50000;
+    })
+    .sort((a, b) => parseFacilityDateScore(b) - parseFacilityDateScore(a) || parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties));
+  const smallAll = allMerged
+    .filter((f) => {
+      const p = parseUsd(f.FacTotalPenalties);
+      return p > 0 && p < 10000;
+    })
+    .sort((a, b) => parseFacilityDateScore(b) - parseFacilityDateScore(a) || parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties));
+
+  const fillTier = (arr, targetAdded) => {
+    let added = 0;
+    for (const f of arr) {
+      if (cappedPool.size >= MAX_NATIONAL_EPA || added >= targetAdded) break;
+      const id = String(f.RegistryID || '').trim();
+      if (id && !cappedPool.has(id)) {
+        cappedPool.set(id, f);
+        added += 1;
+      }
+    }
+  };
+
+  fillTier(bigAll, 500);
+  fillTier(midAll, 300);
+  fillTier(smallAll, 300);
+  fillTier([...bigAll, ...midAll, ...smallAll], MAX_NATIONAL_EPA);
 
   const topNational = Array.from(cappedPool.values())
     .sort((a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties))
     .slice(0, MAX_NATIONAL_EPA);
 
+  const tierCounts = { big: 0, midsize: 0, small: 0 };
+  for (const f of topNational) {
+    const p = parseUsd(f.FacTotalPenalties);
+    if (p >= 50000) tierCounts.big += 1;
+    else if (p >= 10000) tierCounts.midsize += 1;
+    else tierCounts.small += 1;
+  }
+
   return {
     totalFetched: raw.length,
     newlyAdded,
     statesCovered: Object.keys(byState).length,
+    tierCounts,
     topNational,
     byState,
   };
@@ -226,7 +317,7 @@ async function main() {
     : {};
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45000);
+  const timeout = setTimeout(() => controller.abort(), 90000);
   try {
     const [epaRes, newsRes, hfRes] = await Promise.allSettled([
       syncEpaEcho(prev, controller.signal),

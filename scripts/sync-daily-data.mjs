@@ -80,12 +80,22 @@ function parseCsvRows(text) {
   });
 }
 
-async function syncEpaEcho(signal) {
+const MAX_NATIONAL_EPA = 2500;
+const MAX_PER_STATE_EPA = 40;
+const MAX_OSHA_NEWS = 150;
+
+function parseFacilityDateScore(f) {
+  const s = String(f.FacDateLastPenalty || f.FacDateLastFormalAction || f.FacDateLastInspection || '').trim();
+  const m = s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  return m ? Number(`${m[3]}${m[1]}${m[2]}`) : 0;
+}
+
+async function syncEpaEcho(prevSnapshot, signal) {
   const searchUrl = new URL('https://echodata.epa.gov/echo/echo_rest_services.get_facilities');
   searchUrl.searchParams.set('output', 'JSON');
   searchUrl.searchParams.set('p_act', 'Y');
   searchUrl.searchParams.set('p_maj', 'Y');
-  searchUrl.searchParams.set('p_pen', 'gt10000');
+  searchUrl.searchParams.set('p_pen', 'gt5000');
 
   const initResp = await fetch(searchUrl.toString(), { signal, headers: { Accept: 'application/json' } });
   if (!initResp.ok) throw new Error(`EPA ECHO init HTTP ${initResp.status}`);
@@ -97,7 +107,7 @@ async function syncEpaEcho(signal) {
   qidUrl.searchParams.set('output', 'JSON');
   qidUrl.searchParams.set('qid', String(qid));
   qidUrl.searchParams.set('pageno', '1');
-  qidUrl.searchParams.set('responseset', '500');
+  qidUrl.searchParams.set('responseset', '1000');
   qidUrl.searchParams.set('qcolumns', EPA_QCOLUMNS);
 
   const pageResp = await fetch(qidUrl.toString(), { signal, headers: { Accept: 'application/json' } });
@@ -105,55 +115,94 @@ async function syncEpaEcho(signal) {
   const pageJson = await pageResp.json();
   const raw = Array.isArray(pageJson?.Results?.Facilities) ? pageJson.Results.Facilities : [];
 
-  // Keep valid facilities with penalties > 0, up to 15 top facilities per state + top 250 national
-  const byState = {};
-  const national = [];
+  // Capped merge: seed from previously archived facilities, then upsert fresh EPA records by RegistryID
+  const mergedById = new Map();
+  const prevPool = [
+    ...(Array.isArray(prevSnapshot?.epaNationalFacilities) ? prevSnapshot.epaNationalFacilities : []),
+    ...Object.values(prevSnapshot?.epaByState || {}).flat(),
+  ];
+  for (const oldFac of prevPool) {
+    const id = String(oldFac?.RegistryID || '').trim();
+    const st = String(oldFac?.FacState || '').trim().toUpperCase();
+    if (id && ALLOWED_STATES.has(st) && parseUsd(oldFac.FacTotalPenalties) > 0) {
+      mergedById.set(id, oldFac);
+    }
+  }
 
+  let newlyAdded = 0;
   for (const f of raw) {
+    const id = String(f?.RegistryID || '').trim();
+    const st = String(f?.FacState || '').trim().toUpperCase();
+    if (!id || !ALLOWED_STATES.has(st) || parseUsd(f.FacTotalPenalties) <= 0) continue;
+    if (!mergedById.has(id)) newlyAdded += 1;
+    mergedById.set(id, f);
+  }
+
+  const byState = {};
+  for (const f of mergedById.values()) {
     const st = String(f.FacState || '').trim().toUpperCase();
-    if (!ALLOWED_STATES.has(st)) continue;
-    const pen = parseUsd(f.FacTotalPenalties);
-    if (pen <= 0) continue;
     if (!byState[st]) byState[st] = [];
     byState[st].push(f);
-    national.push(f);
   }
 
   for (const st of Object.keys(byState)) {
     byState[st] = byState[st]
-      .sort((a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties))
-      .slice(0, 15);
+      .sort((a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties) || parseFacilityDateScore(b) - parseFacilityDateScore(a))
+      .slice(0, MAX_PER_STATE_EPA);
   }
 
-  const topNational = national
+  // Keep every state's top slice + highest/most-recent nationwide up to MAX_NATIONAL_EPA
+  const cappedPool = new Map();
+  for (const stList of Object.values(byState)) {
+    for (const f of stList) {
+      const id = String(f.RegistryID || '').trim();
+      if (id && !cappedPool.has(id)) cappedPool.set(id, f);
+    }
+  }
+
+  const sortedAll = Array.from(mergedById.values()).sort(
+    (a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties) || parseFacilityDateScore(b) - parseFacilityDateScore(a)
+  );
+  for (const f of sortedAll) {
+    if (cappedPool.size >= MAX_NATIONAL_EPA) break;
+    const id = String(f.RegistryID || '').trim();
+    if (id && !cappedPool.has(id)) cappedPool.set(id, f);
+  }
+
+  const topNational = Array.from(cappedPool.values())
     .sort((a, b) => parseUsd(b.FacTotalPenalties) - parseUsd(a.FacTotalPenalties))
-    .slice(0, 250);
+    .slice(0, MAX_NATIONAL_EPA);
 
   return {
     totalFetched: raw.length,
+    newlyAdded,
     statesCovered: Object.keys(byState).length,
     topNational,
     byState,
   };
 }
 
-async function syncOshaNewsLinks(signal) {
+async function syncOshaNewsLinks(prevSnapshot, signal) {
   const resp = await fetch('https://www.osha.gov/news/newsreleases', { signal, headers: OSHA_HEADERS });
   if (!resp.ok) throw new Error(`OSHA news HTTP ${resp.status}`);
   const html = await resp.text();
-  const links = [];
-  const seen = new Set();
+  const byUrl = new Map();
   for (const m of html.matchAll(/<a[^>]+href="(\/news\/newsreleases\/[^"\/]+\/\d{8}[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi)) {
-    const rel = m[1];
-    if (seen.has(rel)) continue;
-    seen.add(rel);
+    const url = `https://www.osha.gov${m[1]}`;
+    if (byUrl.has(url)) continue;
     const title = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
     if (/cites|cited|agrees to pay|penalt|fines|hazards|violations|fatality|endangering|retaliat/i.test(title)) {
-      links.push({ url: `https://www.osha.gov${rel}`, title });
+      byUrl.set(url, { url, title });
     }
-    if (links.length >= 25) break;
+    if (byUrl.size >= 40) break;
   }
-  return links;
+  for (const oldLink of Array.isArray(prevSnapshot?.oshaNewsIndex) ? prevSnapshot.oshaNewsIndex : []) {
+    if (byUrl.size >= MAX_OSHA_NEWS) break;
+    if (oldLink?.url && !byUrl.has(oldLink.url)) {
+      byUrl.set(oldLink.url, oldLink);
+    }
+  }
+  return Array.from(byUrl.values()).slice(0, MAX_OSHA_NEWS);
 }
 
 async function checkHfCsvCounts(signal) {
@@ -172,23 +221,24 @@ async function checkHfCsvCounts(signal) {
 }
 
 async function main() {
+  const prev = fs.existsSync(SNAPSHOT_PATH)
+    ? JSON.parse(fs.readFileSync(SNAPSHOT_PATH, 'utf8'))
+    : {};
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 45000);
   try {
     const [epaRes, newsRes, hfRes] = await Promise.allSettled([
-      syncEpaEcho(controller.signal),
-      syncOshaNewsLinks(controller.signal),
+      syncEpaEcho(prev, controller.signal),
+      syncOshaNewsLinks(prev, controller.signal),
       checkHfCsvCounts(controller.signal),
     ]);
-
-    const prev = fs.existsSync(SNAPSHOT_PATH)
-      ? JSON.parse(fs.readFileSync(SNAPSHOT_PATH, 'utf8'))
-      : {};
 
     const epaData = epaRes.status === 'fulfilled'
       ? epaRes.value
       : {
           totalFetched: prev.epaTotalFetched || 0,
+          newlyAdded: 0,
           statesCovered: prev.epaStatesCovered || 0,
           topNational: prev.epaNationalFacilities || [],
           byState: prev.epaByState || {},
@@ -221,7 +271,7 @@ async function main() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(SNAPSHOT_PATH, JSON.stringify(snapshot, null, 2) + '\n', 'utf8');
     console.log(
-      `Synced daily snapshot (${snapshot.syncedDate}): ${snapshot.epaNationalFacilities.length} national EPA facilities across ${snapshot.epaStatesCovered} states, ${snapshot.oshaNewsIndex.length} OSHA news links, smallMid=${snapshot.oshaMirrorCounts.smallMid}, repeat=${snapshot.oshaMirrorCounts.repeat}`
+      `Synced daily snapshot (${snapshot.syncedDate}): ${snapshot.epaNationalFacilities.length} merged EPA facilities (+${epaData.newlyAdded} new) across ${snapshot.epaStatesCovered} states, ${snapshot.oshaNewsIndex.length} OSHA news links, smallMid=${snapshot.oshaMirrorCounts.smallMid}, repeat=${snapshot.oshaMirrorCounts.repeat}`
     );
   } finally {
     clearTimeout(timeout);

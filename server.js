@@ -9,6 +9,8 @@ const __dirname = path.dirname(__filename);
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 
@@ -230,11 +232,46 @@ function mapEpaFacilityToProfile(f, fallbackState) {
 // Security headers
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   next();
 });
 
-// Status endpoint so UI knows which live APIs are configured
+// Lightweight bounded per-IP rate limiter protecting upstream EPA/OSHA proxies
+const apiRateHits = new Map();
+const API_RATE_WINDOW_MS = 60 * 1000;
+const API_RATE_MAX = 120;
+app.use('/api', (req, res, next) => {
+  if (req.path === '/status' || req.path === '/health') return next();
+  const now = Date.now();
+  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+  const rec = apiRateHits.get(ip);
+  if (!rec || now >= rec.resetAt) {
+    if (apiRateHits.size >= 5000) {
+      const oldestKey = apiRateHits.keys().next().value;
+      if (oldestKey !== undefined) apiRateHits.delete(oldestKey);
+    }
+    apiRateHits.set(ip, { count: 1, resetAt: now + API_RATE_WINDOW_MS });
+    return next();
+  }
+  rec.count += 1;
+  if (rec.count > API_RATE_MAX) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil((rec.resetAt - now) / 1000))));
+    return res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
+  }
+  return next();
+});
+
+// Health & status endpoints
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    uptimeSec: Math.round(process.uptime()),
+    snapshotLoaded: epaNationalCache.facilities.length > 0 || epaStateCache.size > 0,
+    lastRealDataDate,
+  });
+});
+
 app.get('/api/status', (_req, res) => {
   res.json({
     epaEchoEnabled: true,
@@ -348,14 +385,27 @@ app.get('/api/epa-search', async (req, res) => {
   }
 });
 
-// --- Shared EPA ECHO helpers with 6h crawl cache (official weekly-updated federal fines, no API key required) ---
+// --- Shared EPA ECHO helpers with bounded 6h crawl cache (official weekly-updated federal fines, no API key required) ---
 const SEO_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const epaStateCache = new Map();
 const epaNationalCache = { ts: 0, facilities: [] };
 const epaDfrCache = new Map();
 const seoHtmlCache = new Map();
+const MAX_STATE_CACHE = 160;
+const MAX_DFR_CACHE = 800;
+const MAX_HTML_CACHE = 600;
 const DAILY_SNAPSHOT_PATH = path.resolve(__dirname, 'data', 'daily-snapshot.json');
 let lastRealDataDate = '2027-01-01';
+
+function boundedCacheSet(cacheMap, key, value, maxSize) {
+  if (cacheMap.has(key)) cacheMap.delete(key);
+  while (cacheMap.size >= maxSize) {
+    const oldest = cacheMap.keys().next().value;
+    if (oldest === undefined) break;
+    cacheMap.delete(oldest);
+  }
+  cacheMap.set(key, value);
+}
 
 function markRealDataSynced(dateStr) {
   lastRealDataDate = dateStr || new Date().toISOString().slice(0, 10);
@@ -500,7 +550,7 @@ async function fetchEpaDfrDetails(regId, outerSignal) {
       notices,
       triReleases: { latestYear: latestTriYear, chemicals: triChemicals },
     };
-    epaDfrCache.set(cleanId, { ts: Date.now(), data });
+    boundedCacheSet(epaDfrCache, cleanId, { ts: Date.now(), data }, MAX_DFR_CACHE);
     return data;
   } catch (_e) {
     return cached ? cached.data : null;
@@ -544,8 +594,8 @@ function hydrateFromDailySnapshot() {
         const mapped = rawList
           .map((f) => mapEpaFacilityToProfile(f, st))
           .sort((a, b) => b.violations.reduce((s, v) => s + v.penaltyUsd, 0) - a.violations.reduce((s, v) => s + v.penaltyUsd, 0));
-        epaStateCache.set(`${st}:0:12`, { ts, records: mapped.slice(0, 12) });
-        epaStateCache.set(`${st}:0:25`, { ts, records: mapped.slice(0, 25) });
+        boundedCacheSet(epaStateCache, `${st}:0:12`, { ts, records: mapped.slice(0, 12) }, MAX_STATE_CACHE);
+        boundedCacheSet(epaStateCache, `${st}:0:25`, { ts, records: mapped.slice(0, 25) }, MAX_STATE_CACHE);
       }
     }
     if (snap.syncedDate) markRealDataSynced(snap.syncedDate);
@@ -600,7 +650,7 @@ async function fetchEpaFacilitiesForState(rawState, minPenalty, limit, signal) {
     .sort((a, b) => b.violations.reduce((s, v) => s + v.penaltyUsd, 0) - a.violations.reduce((s, v) => s + v.penaltyUsd, 0));
 
   if (allMapped.length > 0) {
-    epaStateCache.set(baseKey, { ts: now, records: allMapped.slice(0, 25) });
+    boundedCacheSet(epaStateCache, baseKey, { ts: now, records: allMapped.slice(0, 25) }, MAX_STATE_CACHE);
     markRealDataSynced();
   }
 
@@ -609,7 +659,7 @@ async function fetchEpaFacilitiesForState(rawState, minPenalty, limit, signal) {
     .slice(0, limit);
 
   if (records.length > 0) {
-    epaStateCache.set(key, { ts: now, records });
+    boundedCacheSet(epaStateCache, key, { ts: now, records }, MAX_STATE_CACHE);
   }
   return records;
 }
@@ -874,7 +924,7 @@ async function fetchHfOshaLayer(layerKey, signal) {
   const resp = await fetch(cfg.url, {
     signal,
     headers: {
-      'User-Agent': 'Mozilla/5.0 (compatible; PenaltyIndex-DataSync/1.0; +https://penaltyindex.example.com)',
+      'User-Agent': 'Mozilla/5.0 (compatible; PenaltyIndex-DataSync/1.0; +https://penaltyindex.vercel.app)',
       Accept: 'text/csv,text/plain,*/*',
     },
   });
@@ -1251,7 +1301,7 @@ app.get('/api/osha-search', async (req, res) => {
 
 // Polite User-Agent header for public OSHA.gov enforcement releases (no API key or Login.gov required)
 const OSHA_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (compatible; PenaltyIndex-DataSync/1.0; +https://penaltyindex.example.com)',
+  'User-Agent': 'Mozilla/5.0 (compatible; PenaltyIndex-DataSync/1.0; +https://penaltyindex.vercel.app)',
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
 };
 
@@ -1707,11 +1757,11 @@ async function getSitemapCompanies(signal) {
   const topSmall = [...(hfOshaCache.smallMid.records || [])]
     .filter((c) => (c.violations[0]?.penaltyUsd || 0) > 0)
     .sort((a, b) => (b.violations[0]?.penaltyUsd || 0) - (a.violations[0]?.penaltyUsd || 0))
-    .slice(0, 180);
+    .slice(0, 1000);
   for (const c of topSmall) {
     if (c.slug && !bySlug.has(c.slug)) bySlug.set(c.slug, c);
   }
-  return Array.from(bySlug.values()).slice(0, 650);
+  return Array.from(bySlug.values()).slice(0, 2500);
 }
 
 async function fetchEpaFacilityByFrs(regId, fallbackState, signal) {
@@ -2012,7 +2062,7 @@ app.get('/directory', async (req, res) => {
   });
 
   if (recentRecords.length > 0) {
-    seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
+    boundedCacheSet(seoHtmlCache, canonicalUrl, { ts: Date.now(), html }, MAX_HTML_CACHE);
   }
   res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
   res.type('html').send(html);
@@ -2021,7 +2071,24 @@ app.get('/directory', async (req, res) => {
 app.get('/state/:slug', async (req, res) => {
   const slug = String(req.params.slug || '').toLowerCase();
   const entry = STATE_BY_SLUG.get(slug);
-  if (!entry) return res.redirect(302, '/');
+  if (!entry) {
+    const base = safeBaseUrl(req);
+    const html404 = renderSeoShell({
+      title: 'State Directory Not Found | PenaltyIndex',
+      description: 'Browse official US EPA ECHO and OSHA enforcement records across all 50 states.',
+      canonicalUrl: `${base}/directory`,
+      breadcrumbs: [{ label: 'Home', href: '/' }, { label: 'Directory', href: '/directory' }, { label: 'State Not Found' }],
+      bodyHtml: `<section class="panel panel-pad">
+        <h1 class="page-title">State Enforcement Directory Not Found</h1>
+        <p class="page-subtitle" style="margin-top:8px;">No US state directory matched that URL. Browse all 50 state hubs below.</p>
+        <div class="source-controls" style="margin-top:16px;">
+          <a href="/directory" class="btn btn-primary" style="text-decoration:none;">Browse All 50 States →</a>
+          <a href="/" class="btn btn-secondary" style="text-decoration:none;">Return to Live Feed</a>
+        </div>
+      </section>`,
+    });
+    return res.status(404).type('html').send(html404);
+  }
 
   const base = safeBaseUrl(req);
   const canonicalUrl = `${base}/state/${slugify(entry.name)}`;
@@ -2252,7 +2319,7 @@ app.get('/state/:slug', async (req, res) => {
   });
 
   if (all.length > 0) {
-    seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
+    boundedCacheSet(seoHtmlCache, canonicalUrl, { ts: Date.now(), html }, MAX_HTML_CACHE);
   }
   res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
   res.type('html').send(html);
@@ -2261,7 +2328,24 @@ app.get('/state/:slug', async (req, res) => {
 app.get('/code/:slug', async (req, res) => {
   const codeSlug = String(req.params.slug || '').toLowerCase();
   const guide = GUIDE_BY_SLUG.get(codeSlug);
-  if (!guide) return res.redirect(302, '/');
+  if (!guide) {
+    const base = safeBaseUrl(req);
+    const html404 = renderSeoShell({
+      title: 'Violation Code Guide Not Found | PenaltyIndex',
+      description: 'Browse OSHA 29 CFR standards and EPA environmental statute penalty guides.',
+      canonicalUrl: `${base}/directory`,
+      breadcrumbs: [{ label: 'Home', href: '/' }, { label: 'Directory', href: '/directory' }, { label: 'Code Not Found' }],
+      bodyHtml: `<section class="panel panel-pad">
+        <h1 class="page-title">Violation Code Guide Not Found</h1>
+        <p class="page-subtitle" style="margin-top:8px;">No EPA or OSHA violation guide matched that code slug. Explore all indexed 29 CFR and EPA statute guides below.</p>
+        <div class="source-controls" style="margin-top:16px;">
+          <a href="/directory#code-guides" class="btn btn-primary" style="text-decoration:none;">Browse Violation Code Guides →</a>
+          <a href="/osha-top-10-2027" class="btn btn-secondary" style="text-decoration:none;">2027 OSHA Top Standards</a>
+        </div>
+      </section>`,
+    });
+    return res.status(404).type('html').send(html404);
+  }
 
   const base = safeBaseUrl(req);
   const canonicalUrl = `${base}/code/${slugify(guide.code)}`;
@@ -2432,7 +2516,7 @@ app.get('/code/:slug', async (req, res) => {
   });
 
   if (matching.length > 0) {
-    seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
+    boundedCacheSet(seoHtmlCache, canonicalUrl, { ts: Date.now(), html }, MAX_HTML_CACHE);
   }
   res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
   res.type('html').send(html);
@@ -2781,7 +2865,7 @@ app.get('/company/:slug', async (req, res) => {
       </section>`,
   });
 
-  seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
+  boundedCacheSet(seoHtmlCache, canonicalUrl, { ts: Date.now(), html }, MAX_HTML_CACHE);
   res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
   res.type('html').send(html);
 });
@@ -2926,7 +3010,7 @@ app.get('/top-fines-2027', async (req, res) => {
       ${renderFaqSection(faqs)}`,
   });
 
-  if (ranked.length > 0) seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
+  if (ranked.length > 0) boundedCacheSet(seoHtmlCache, canonicalUrl, { ts: Date.now(), html }, MAX_HTML_CACHE);
   res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
   res.type('html').send(html);
 });
@@ -3073,7 +3157,7 @@ app.get('/osha-top-10-2027', async (req, res) => {
       </section>`,
   });
 
-  if (topStandards.length > 0) seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
+  if (topStandards.length > 0) boundedCacheSet(seoHtmlCache, canonicalUrl, { ts: Date.now(), html }, MAX_HTML_CACHE);
   res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
   res.type('html').send(html);
 });
@@ -3129,14 +3213,56 @@ app.get('/sources', (req, res) => {
   res.type('html').send(html);
 });
 
+// Serve homepage HTML with origin-matched canonical and social share URLs
+const INDEX_HTML_TEMPLATE = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+
+app.get('/', (req, res) => {
+  const origin = safeBaseUrl(req);
+  const html = INDEX_HTML_TEMPLATE.replace(/https:\/\/penaltyindex\.vercel\.app/g, origin);
+  res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+  res.type('html').send(html);
+});
+
 // Serve plain HTML/CSS/JS static files
-app.use(express.static(PUBLIC_DIR));
+app.use(express.static(PUBLIC_DIR, { maxAge: '1h' }));
 
-// SPA fallback confined to index.html inside PUBLIC_DIR
-app.get('/{*splat}', (_req, res) => {
-  res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+// Clean 404 handler for unknown API or web routes (no soft-404s)
+app.use((req, res) => {
+  if (req.path.startsWith('/api/')) {
+    return res.status(404).json({ error: 'API endpoint not found.' });
+  }
+  const base = safeBaseUrl(req);
+  const html404 = renderSeoShell({
+    title: 'Page Not Found | PenaltyIndex',
+    description: 'Search the free 2027 US EPA ECHO and OSHA enforcement directory across all 50 states.',
+    canonicalUrl: `${base}/`,
+    breadcrumbs: [{ label: 'Home', href: '/' }, { label: 'Page Not Found' }],
+    bodyHtml: `<section class="panel panel-pad">
+      <h1 class="page-title">Page Not Found</h1>
+      <p class="page-subtitle" style="margin-top:8px;">The requested PenaltyIndex URL does not exist. Launch live lookup or browse all 50 state hubs below.</p>
+      <div class="source-controls" style="margin-top:16px;">
+        <a href="/" class="btn btn-primary" style="text-decoration:none;">Open Live Search →</a>
+        <a href="/directory" class="btn btn-secondary" style="text-decoration:none;">Browse All 50 States &amp; Codes</a>
+      </div>
+    </section>`,
+  });
+  return res.status(404).type('html').send(html404);
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(`PenaltyIndex (HTML + JS) running at http://${HOST}:${PORT}`);
+// Global Express error handler (prevents leaked stack traces)
+app.use((err, req, res, _next) => {
+  console.error('[server error]', err?.message || err);
+  if (res.headersSent) return;
+  if (req.path.startsWith('/api/')) {
+    return res.status(500).json({ error: 'Internal server error. Please try again.' });
+  }
+  return res.status(500).type('text/plain').send('Service temporarily unavailable. Please retry shortly.');
 });
+
+if (!process.env.VERCEL) {
+  app.listen(PORT, HOST, () => {
+    console.log(`PenaltyIndex (HTML + JS) running at http://${HOST}:${PORT}`);
+  });
+}
+
+export default app;

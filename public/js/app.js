@@ -25,6 +25,8 @@
     liveLoading: true,
     oshaEnabled: false,
     sourceError: '',
+    dfrCache: {},
+    dfrLoadingId: '',
     filters: {
       query: '',
       agency: 'ALL',
@@ -1196,9 +1198,36 @@
     return [driver1, driver2, driver3];
   }
 
+  async function ensureEpaDfrLoaded(regId) {
+    if (!regId || state.dfrCache[regId] || state.dfrLoadingId === regId) return;
+    state.dfrLoadingId = regId;
+    try {
+      const resp = await fetch(`/api/company-gov-detail?type=epa&id=${encodeURIComponent(regId)}`);
+      if (resp.ok) {
+        const json = await resp.json();
+        if (json && json.dfr) {
+          state.dfrCache[regId] = json.dfr;
+        } else {
+          state.dfrCache[regId] = { empty: true };
+        }
+      } else {
+        state.dfrCache[regId] = { empty: true };
+      }
+    } catch (_e) {
+      state.dfrCache[regId] = { empty: true };
+    } finally {
+      state.dfrLoadingId = '';
+      if (state.view === 'profile') render();
+    }
+  }
+
   function renderProfile() {
     const company = state.companies.find((c) => c.id === state.selectedCompanyId) || state.companies[0];
     if (!company) return [el('p', { text: 'No company selected.' })];
+
+    if (company.registryId && !state.dfrCache[company.registryId]) {
+      ensureEpaDfrLoaded(company.registryId);
+    }
 
     const saved = state.watchlistIds.includes(company.id);
     const totalPen = getTotalPenalty(company);
@@ -1207,6 +1236,10 @@
       (b.penaltyUsd || 0) - (a.penaltyUsd || 0)
     );
     const topV = sortedViolations[0] || {};
+    const gov = company.govDetails || {};
+    const dfr = company.registryId && state.dfrCache[company.registryId] && !state.dfrCache[company.registryId].empty
+      ? state.dfrCache[company.registryId]
+      : null;
     const stateSlug = String(company.stateName || '')
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
@@ -1268,9 +1301,166 @@
             onClick: () => exportCsv([company], `penaltyindex-${company.id}.csv`, false),
             text: 'Export Company CSV',
           }),
+          company.slug
+            ? el('a', {
+                href: `/company/${company.slug}`,
+                class: 'btn btn-secondary',
+                style: 'text-decoration:none;text-align:center;',
+                text: 'Open Public Docket Page →',
+              })
+            : null,
         ]),
       ]),
     ]);
+
+    const kvRow = (label, val, mono = false) =>
+      el('div', { class: 'kv-row' }, [
+        el('span', { class: 'kv-label', text: label }),
+        el('span', { class: `kv-val${mono ? ' mono' : ''}`, text: String(val ?? 'N/A') }),
+      ]);
+
+    const buildGovPanel = () => {
+      if (gov.agency === 'EPA' || company.registryId) {
+        const flags = [];
+        if (gov.programFlags && gov.programFlags.air) flags.push('CAA (Air)');
+        if (gov.programFlags && gov.programFlags.water) flags.push('CWA / NPDES');
+        if (gov.programFlags && gov.programFlags.waste) flags.push('RCRA (Waste)');
+        if (gov.programFlags && gov.programFlags.tri) flags.push('TRI (Toxic Release)');
+
+        return el('section', { class: 'panel panel-pad' }, [
+          el('h2', { class: 'panel-title', text: 'Official EPA ECHO Database Record' }),
+          el('p', { class: 'panel-desc', style: 'margin-bottom:10px;', text: 'Exact facility fields returned from US EPA ECHO (echodata.epa.gov).' }),
+          el('div', { class: 'form-two' }, [
+            el('div', { class: 'kv-list' }, [
+              kvRow('FRS Registry ID', gov.registryId || company.registryId, true),
+              dfr && (dfr.county || dfr.epaRegion) ? kvRow('County / EPA Region', [dfr.county, dfr.epaRegion ? `Region ${dfr.epaRegion}` : ''].filter(Boolean).join(' · ')) : null,
+              kvRow('Compliance Status', gov.complianceStatus || 'Active Registry'),
+              kvRow('Significant Non-Compliance', gov.significantNonCompliance ? 'Yes (SNC / HPV)' : 'No'),
+              kvRow('Quarters in NC (3-Yr)', `${gov.qtrsWithNC ?? 0} quarter(s)`, true),
+              kvRow('Last Inspection', fmtDate(gov.lastInspectionDate), true),
+            ]),
+            el('div', { class: 'kv-list' }, [
+              kvRow('5-Yr Total Penalties', fmtCurrency(gov.totalPenaltiesUsd ?? totalPen), true),
+              kvRow('Penalty Count (5-Yr)', gov.penaltyCount ?? company.violations.length, true),
+              kvRow('Last Penalty', gov.lastPenaltyUsd > 0 ? `${fmtCurrency(gov.lastPenaltyUsd)} (${fmtDate(gov.lastPenaltyDate)})` : fmtDate(gov.lastPenaltyDate), true),
+              kvRow('Formal Actions (5-Yr)', `${gov.formalActionCount ?? 0} (Last: ${fmtDate(gov.lastFormalActionDate)})`, true),
+              gov.mediaPenalties
+                ? kvRow('CAA / CWA / RCRA Split', `CAA ${fmtCurrency(gov.mediaPenalties.caa)} · CWA ${fmtCurrency(gov.mediaPenalties.cwa)} · RCRA ${fmtCurrency(gov.mediaPenalties.rcra)}`, true)
+                : null,
+              kvRow('Active EPA Programs', flags.length > 0 ? flags.join(', ') : 'General FRS'),
+            ]),
+          ]),
+          gov.naicsDescriptions && gov.naicsDescriptions.length > 0
+            ? el('p', { class: 'docket-note', style: 'margin-top:10px;', text: `NAICS Classifications: ${gov.naicsDescriptions.join(' | ')}` })
+            : null,
+        ]);
+      }
+
+      if (gov.inspectionNumber) {
+        const bd = gov.breakdown || {};
+        const citedList = Array.isArray(gov.standardsCited) ? gov.standardsCited : [];
+        return el('section', { class: 'panel panel-pad' }, [
+          el('h2', { class: 'panel-title', text: 'Official OSHA Inspection Record' }),
+          el('p', { class: 'panel-desc', style: 'margin-bottom:10px;', text: 'Exact workplace inspection and penalty breakdown from DOL OSHA records.' }),
+          el('div', { class: 'form-two' }, [
+            el('div', { class: 'kv-list' }, [
+              kvRow('OSHA Inspection #', gov.inspectionNumber, true),
+              kvRow('Ownership Type', gov.ownership || 'Private'),
+              kvRow('Employees at Site', gov.employeesAtSite > 0 ? gov.employeesAtSite.toLocaleString('en-US') : 'Not listed', true),
+              kvRow('Inspection Type / Scope / Focus', `${gov.inspectionType} · ${gov.inspectionScope} · ${gov.inspectionFocus}`),
+            ]),
+            el('div', { class: 'kv-list' }, [
+              kvRow('Opened / Closed', `${gov.openedDate || 'N/A'} → ${gov.closedDate || 'Open'}`, true),
+              kvRow('Initial vs. Current Penalty', `${fmtCurrency(gov.initialPenaltyUsd)} initial → ${fmtCurrency(gov.currentPenaltyUsd)} current`, true),
+              kvRow('Violations Breakdown', `${gov.totalViolations || 0} total (${bd.willful || 0} Willful · ${bd.repeat || 0} Repeat · ${bd.serious || 0} Serious · ${bd.other || 0} Other)`, true),
+              kvRow('Latest Citation Issued', fmtDate(gov.latestCitationDate || topV.issuedDate), true),
+            ]),
+          ]),
+          citedList.length > 0
+            ? el('div', { style: 'margin-top:12px;' }, [
+                el('div', { class: 'field-label', style: 'margin-bottom:6px;', text: `All Cited 29 CFR Standards (${citedList.length})` }),
+                el('div', { class: 'seo-chip-row' }, citedList.map((std) => {
+                  const gMatch = DATA.VIOLATION_GUIDES.find((g) => std.startsWith(g.code));
+                  return gMatch
+                    ? el('button', {
+                        type: 'button',
+                        class: 'seo-chip mono',
+                        onClick: () => {
+                          state.guideQuery = gMatch.code;
+                          state.selectedGuideCode = gMatch.code;
+                          navigate('guides');
+                        },
+                        text: `${std} (${gMatch.shortTitle}) →`,
+                      })
+                    : el('span', { class: 'seo-chip mono', text: std });
+                })),
+              ])
+            : null,
+        ]);
+      }
+
+      if (Array.isArray(gov.officialExcerpts) && gov.officialExcerpts.length > 0) {
+        return el('section', { class: 'panel panel-pad' }, [
+          el('h2', { class: 'panel-title', text: 'Official OSHA Enforcement Release Details' }),
+          el('p', { class: 'panel-desc', style: 'margin-bottom:10px;', text: `Published ${fmtDate(gov.releaseDate || topV.issuedDate)} on osha.gov` }),
+          ...gov.officialExcerpts.map((p) => el('p', { class: 'docket-body', style: 'margin-bottom:8px;', text: p })),
+        ]);
+      }
+      return null;
+    };
+
+    const buildDfrPanel = () => {
+      if (!company.registryId) return null;
+      if (state.dfrLoadingId === company.registryId && !dfr) {
+        return el('section', { class: 'panel panel-pad' }, [
+          el('p', { class: 'docket-note', text: 'Loading live EPA Detailed Facility Report (formal enforcement cases, permits, notices & TRI releases)…' }),
+        ]);
+      }
+      if (!dfr) return null;
+      const blocks = [];
+      if (Array.isArray(dfr.formalActions) && dfr.formalActions.length > 0) {
+        blocks.push(el('section', { class: 'panel' }, [
+          el('div', { class: 'panel-head' }, [
+            el('h2', { class: 'panel-title', text: `Official EPA Formal Cases & Settlements (${dfr.formalActions.length})` }),
+          ]),
+          el('div', { class: 'table-wrap' }, [
+            el('table', {}, [
+              el('thead', {}, [
+                el('tr', {}, [
+                  el('th', { text: 'Case Name & ID' }),
+                  el('th', { text: 'Statute / Lead' }),
+                  el('th', { text: 'Date' }),
+                  el('th', { class: 'right', text: 'Penalty USD' }),
+                  el('th', { class: 'right', text: 'Compliance / SEP' }),
+                ]),
+              ]),
+              el('tbody', {}, dfr.formalActions.map((a) => el('tr', {}, [
+                el('td', {}, [
+                  el('div', { class: 'cell-title', text: a.caseName }),
+                  el('div', { class: 'cell-sub mono', text: `${a.caseId}${a.lawSection ? ` · Sec. ${a.lawSection}` : ''}` }),
+                ]),
+                el('td', {}, [
+                  el('span', { class: 'stamp stamp-epa', text: a.statute || 'EPA' }),
+                  el('span', { class: 'docket-note', style: 'margin-left:6px;', text: a.leadAgency || '' }),
+                ]),
+                el('td', { class: 'mono', text: fmtDate(a.issueDate) }),
+                el('td', { class: 'right mono', text: fmtCurrency(a.federalPenaltyUsd + a.stateLocalPenaltyUsd) }),
+                el('td', { class: 'right mono', text: fmtCurrency(a.compActionCostUsd + a.sepCostUsd) }),
+              ]))),
+            ]),
+          ]),
+        ]));
+      }
+      if (dfr.triReleases && Array.isArray(dfr.triReleases.chemicals) && dfr.triReleases.chemicals.length > 0) {
+        blocks.push(el('section', { class: 'panel panel-pad' }, [
+          el('h2', { class: 'panel-title', style: 'margin-bottom:6px;', text: `EPA Toxics Release Inventory (TRI) Chemicals${dfr.triReleases.latestYear ? ` (${dfr.triReleases.latestYear})` : ''}` }),
+          el('div', { class: 'seo-chip-row' }, dfr.triReleases.chemicals.map((ch) =>
+            el('span', { class: 'seo-chip', text: `${ch.name}: ${ch.latestPounds} lbs` })
+          )),
+        ]));
+      }
+      return blocks.length > 0 ? el('div', { style: 'display:flex;flex-direction:column;gap:16px;' }, blocks) : null;
+    };
 
     const citationsPanel = el('section', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
@@ -1336,7 +1526,7 @@
         ]),
         el('div', { class: 'kv-row' }, [
           el('span', { class: 'kv-label', text: 'Case / Registry' }),
-          el('span', { class: 'kv-val mono', text: company.registryId || topV.caseNumber || company.id }),
+          el('span', { class: 'kv-val mono', text: company.registryId || gov.inspectionNumber || topV.caseNumber || company.id }),
         ]),
         el('div', { class: 'kv-row' }, [
           el('span', { class: 'kv-label', text: 'Latest Filing' }),
@@ -1371,7 +1561,13 @@
       driversCard,
     ]);
 
-    return [backBtn, headerPanel, el('div', { class: 'two-col' }, [citationsPanel, sideCol])];
+    return [
+      backBtn,
+      headerPanel,
+      buildGovPanel(),
+      buildDfrPanel(),
+      el('div', { class: 'two-col' }, [citationsPanel, sideCol]),
+    ].filter(Boolean);
   }
 
   function renderStates() {
@@ -1970,7 +2166,7 @@
     const currentLabel = crumbMap[state.view] || 'Lead Feed';
     crumb.textContent = currentLabel;
     document.title = state.view === 'overview'
-      ? 'EPA & OSHA Violation & Fine Lookup (Free) | PenaltyIndex'
+      ? '2027 EPA & OSHA Violation Lookup (Free) | PenaltyIndex'
       : `${currentLabel.slice(0, 42)} | PenaltyIndex`;
 
     let nodes = [];

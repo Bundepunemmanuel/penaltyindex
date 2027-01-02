@@ -50,6 +50,20 @@ function cleanNaicsDesc(raw) {
   return colonIdx >= 0 ? first.slice(colonIdx + 1).trim() : first;
 }
 
+function makeSlugPart(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function buildCompanySlug(name, stateCode, uniqueToken) {
+  const base = makeSlugPart(name).slice(0, 56).replace(/-+$/, '') || 'facility';
+  const st = makeSlugPart(stateCode || 'us');
+  const tok = makeSlugPart(uniqueToken).slice(-24).replace(/^-+/, '') || 'rec';
+  return `${base}-${st}-${tok}`;
+}
+
 function mapEpaFacilityToProfile(f, fallbackState) {
   const regId = String(f.RegistryID || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const stateCode = String(f.FacState || fallbackState).trim().toUpperCase();
@@ -61,6 +75,8 @@ function mapEpaFacilityToProfile(f, fallbackState) {
   const lastInspDate = toIsoDate(f.FacDateLastInspection);
   const qtrsNc = Number(f.FacQtrsWithNC || 0);
   const formalCount = Number(f.FacFormalActionCount || 0);
+  const penaltyCount = Number(f.FacPenaltyCount || 0);
+  const lastPenAmt = parseUsd(f.FacLastPenaltyAmt);
   const isSv = f.CurrSvFlag === '1' || f.FacSNCFlg === 'Y';
   const isVio = f.CurrVioFlag === '1';
 
@@ -151,22 +167,62 @@ function mapEpaFacilityToProfile(f, fallbackState) {
     });
   }
 
+  const facName = String(f.FacName || 'Unnamed Facility').trim();
+  const dfrUrl = `https://echo.epa.gov/detailed-facility-report?fid=${encodeURIComponent(regId)}`;
+  const naicsCodes = String(f.FacNAICSCodes || '').trim().split(/\s+/).filter(Boolean);
+  const naicsDescriptions = String(f.FacNAICSDescs || '')
+    .split(/\s*,\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   return {
     id: `epa-live-${regId}`,
+    slug: buildCompanySlug(facName, stateCode, regId),
     isLive: true,
     registryId: regId,
-    name: String(f.FacName || 'Unnamed Facility'),
+    dataFreshness: 'EPA ECHO (echodata.epa.gov, weekly)',
+    name: facName,
     city: String(f.FacCity || ''),
     state: stateCode,
     stateName: ALLOWED_STATES.get(stateCode) || stateCode,
     address: [f.FacStreet, f.FacCity, stateCode, f.FacZip].filter(Boolean).join(', '),
     phone: 'Not in EPA ECHO feed',
-    website: `https://echo.epa.gov/detailed-facility-report?fid=${encodeURIComponent(regId)}`,
+    website: dfrUrl,
     industry: cleanNaicsDesc(f.FacNAICSDescs),
-    naics: String(f.FacNAICSCodes || '').trim().split(/\s+/)[0] || 'N/A',
+    naics: naicsCodes[0] || 'N/A',
     employeeEstimate: 'Major EPA-Regulated Site',
-    overview: `Live federal enforcement profile pulled from EPA ECHO (FRS Registry ID: ${regId}). Last inspection: ${lastInspDate}. Compliance status: ${String(f.FacComplianceStatus || 'Active Registry')}.`,
+    overview: `Official EPA ECHO record (FRS Registry ID: ${regId}). Compliance status: ${String(f.FacComplianceStatus || 'Active Registry')}. ${formalCount} formal enforcement action(s) and ${qtrsNc} quarter(s) with non-compliance recorded; last inspection ${lastInspDate}.`,
     recommendedBuyers: ['Environmental Remediation', 'Commercial Insurance Brokers'],
+    govDetails: {
+      agency: 'EPA',
+      sourceSystem: 'EPA ECHO (FRS / ICIS)',
+      registryId: regId,
+      dfrUrl,
+      street: String(f.FacStreet || '').trim(),
+      city: String(f.FacCity || '').trim(),
+      state: stateCode,
+      zip: String(f.FacZip || '').trim(),
+      complianceStatus: String(f.FacComplianceStatus || 'Active Registry').trim(),
+      significantNonCompliance: isSv,
+      currentViolationFlag: isVio,
+      qtrsWithNC: qtrsNc,
+      formalActionCount: formalCount,
+      penaltyCount,
+      totalPenaltiesUsd: totalPen,
+      lastPenaltyUsd: lastPenAmt,
+      lastPenaltyDate: lastPenDate,
+      lastFormalActionDate: toIsoDate(f.FacDateLastFormalAction),
+      lastInspectionDate: lastInspDate,
+      mediaPenalties: { caa: caaPen, cwa: cwaPen, rcra: rcraPen },
+      programFlags: {
+        air: f.AIRFlag === 'Y',
+        water: f.NPDESFlag === 'Y',
+        waste: f.RCRAFlag === 'Y',
+        tri: f.TRIFlag === 'Y',
+      },
+      naicsCodes,
+      naicsDescriptions,
+    },
     violations,
   };
 }
@@ -296,13 +352,182 @@ app.get('/api/epa-search', async (req, res) => {
 const SEO_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const epaStateCache = new Map();
 const epaNationalCache = { ts: 0, facilities: [] };
+const epaDfrCache = new Map();
 const seoHtmlCache = new Map();
 const DAILY_SNAPSHOT_PATH = path.resolve(__dirname, 'data', 'daily-snapshot.json');
-let lastRealDataDate = '2026-12-28';
+let lastRealDataDate = '2027-01-01';
 
 function markRealDataSynced(dateStr) {
   lastRealDataDate = dateStr || new Date().toISOString().slice(0, 10);
 }
+
+async function fetchEpaDfrDetails(regId, outerSignal) {
+  const cleanId = String(regId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!cleanId) return null;
+  const cached = epaDfrCache.get(cleanId);
+  if (cached && Date.now() - cached.ts < SEO_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const subCtrl = new AbortController();
+  const subTimeout = setTimeout(() => subCtrl.abort(), 6500);
+  const onOuterAbort = () => subCtrl.abort();
+  if (outerSignal) {
+    if (outerSignal.aborted) subCtrl.abort();
+    else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+  }
+
+  try {
+    const url = `https://echodata.epa.gov/echo/dfr_rest_services.get_dfr?output=JSON&p_id=${encodeURIComponent(cleanId)}`;
+    const resp = await fetch(url, { signal: subCtrl.signal, headers: { Accept: 'application/json' } });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    const res = json?.Results || {};
+
+    const permitsRaw = Array.isArray(res.Permits) ? res.Permits : [];
+    const seenPermits = new Set();
+    const permits = [];
+    let county = '';
+    let epaRegion = '';
+    let facilityStatus = '';
+    let latitude = '';
+    let longitude = '';
+
+    for (const p of permitsRaw) {
+      if (!county && p.FacilityCountyName) county = String(p.FacilityCountyName).trim();
+      if (!epaRegion && p.EPARegion) epaRegion = String(p.EPARegion).trim();
+      if (!facilityStatus && p.FacilityStatus) facilityStatus = String(p.FacilityStatus).trim();
+      if (!latitude && p.Latitude) latitude = String(p.Latitude).trim();
+      if (!longitude && p.Longitude) longitude = String(p.Longitude).trim();
+      const key = `${p.Statute || ''}:${p.EPASystem || ''}:${p.SourceID || ''}`;
+      if (p.SourceID && !seenPermits.has(key)) {
+        seenPermits.add(key);
+        permits.push({
+          statute: String(p.Statute || '').trim(),
+          epaSystem: String(p.EPASystem || '').trim(),
+          sourceId: String(p.SourceID || '').trim(),
+          facilityStatus: String(p.FacilityStatus || '').trim(),
+          universe: String(p.Universe || '').trim(),
+        });
+      }
+      if (permits.length >= 12) break;
+    }
+
+    const complianceSummaries = (Array.isArray(res.EnforcementComplianceSummaries?.Summaries)
+      ? res.EnforcementComplianceSummaries.Summaries
+      : []
+    ).map((s) => ({
+      statute: String(s.Statute || '').trim(),
+      inspections: s.Inspections != null ? Number(s.Inspections) : null,
+      lastInspection: toIsoDate(s.LastInspection),
+      currentStatus: String(s.CurrentStatus || '').trim(),
+      qtrsInNC: Number(s.QtrsInNC || 0),
+      qtrsInSNC: Number(s.QtrsInSNC || 0),
+      informalActions: Number(s.InformalActions || 0),
+      formalActions: Number(s.FormalActions || 0),
+      totalPenaltiesUsd: parseUsd(s.TotalPenalties),
+    }));
+
+    const caseActions = Array.isArray(res.CaseFormalActions?.Action) ? res.CaseFormalActions.Action : [];
+    const icisActions = Array.isArray(res.ICISFormalActions?.Action) ? res.ICISFormalActions.Action : [];
+    const seenCases = new Set();
+    const formalActions = [];
+    for (const a of [...caseActions, ...icisActions]) {
+      const cid = String(a.CaseID || a.ActivityID || a.EnfIdentifier || '').trim();
+      const dedupeKey = `${cid}:${a.IssueDate || a.SettlementDate || ''}`;
+      if (seenCases.has(dedupeKey)) continue;
+      seenCases.add(dedupeKey);
+      const settlements = Array.isArray(a.Settlements?.Settlement) ? a.Settlements.Settlement : [];
+      const firstSet = settlements[0] || {};
+      const fedPen = parseUsd(firstSet.FederalPenalty);
+      const stPen = parseUsd(firstSet.StateLocalPenalty);
+      const collected = parseUsd(firstSet.PenaltyAmountCollected);
+      const sepCost = parseUsd(firstSet.SepCost);
+      const compCost = parseUsd(firstSet.CompActionCost);
+      const costRec = parseUsd(firstSet.TotalCostRecovery);
+      formalActions.push({
+        caseId: cid || 'ECHO Action',
+        activityId: String(a.ActivityID || '').trim(),
+        statute: String(a.StatuteCode || a.Statute || '').trim(),
+        lawSection: String(a.LawSectionCode || '').trim(),
+        epaSystem: String(a.EPASystem || '').trim(),
+        leadAgency: String(a.LeadAgency || '').trim(),
+        caseType: String(a.CaseType || '').trim(),
+        caseName: String(a.CaseName || a.ActivityName || 'Enforcement Action').trim(),
+        issueDate: toIsoDate(a.IssueDate || firstSet.SettlementDate),
+        settlementDate: toIsoDate(firstSet.SettlementDate),
+        federalPenaltyUsd: fedPen,
+        stateLocalPenaltyUsd: stPen,
+        penaltyCollectedUsd: collected,
+        sepCostUsd: sepCost,
+        compActionCostUsd: compCost,
+        costRecoveryUsd: costRec,
+      });
+      if (formalActions.length >= 15) break;
+    }
+
+    const notices = (Array.isArray(res.Notices?.Notice) ? res.Notices.Notice : [])
+      .slice(0, 10)
+      .map((n) => ({
+        statute: String(n.Statute || '').trim(),
+        actionType: String(n.ActionType || '').trim(),
+        leadAgency: String(n.LeadAgency || '').trim(),
+        noticeDate: toIsoDate(n.NoticeDate),
+        enfIdentifier: String(n.EnfIdentifier || '').trim(),
+      }));
+
+    const triHeader = Array.isArray(res.TRIReleases?.Header) ? res.TRIReleases.Header[0] : null;
+    const latestTriYear = triHeader?.Year10 || '';
+    const triChemicals = (Array.isArray(res.TRIReleases?.Chemicals) ? res.TRIReleases.Chemicals : [])
+      .map((ch) => ({
+        name: String(ch.ChemicalName || '').trim(),
+        latestPounds: String(ch.Year10Pounds || ch.Year9Pounds || '').trim(),
+        prevPounds: String(ch.Year9Pounds || '').trim(),
+      }))
+      .filter((ch) => ch.name && ch.latestPounds && ch.latestPounds !== '0' && ch.latestPounds !== 'A')
+      .slice(0, 10);
+
+    const data = {
+      registryId: cleanId,
+      county,
+      epaRegion,
+      facilityStatus,
+      latitude,
+      longitude,
+      permits,
+      complianceSummaries,
+      formalActions,
+      notices,
+      triReleases: { latestYear: latestTriYear, chemicals: triChemicals },
+    };
+    epaDfrCache.set(cleanId, { ts: Date.now(), data });
+    return data;
+  } catch (_e) {
+    return cached ? cached.data : null;
+  } finally {
+    clearTimeout(subTimeout);
+    if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+app.get('/api/company-gov-detail', async (req, res) => {
+  const type = String(req.query.type || 'epa').trim().toLowerCase();
+  const id = String(req.query.id || '').trim();
+  if (!id) return res.status(400).json({ error: 'Missing id parameter.' });
+
+  if (type === 'epa') {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const dfr = await fetchEpaDfrDetails(id, controller.signal);
+      if (!dfr) return res.status(404).json({ error: 'EPA Detailed Facility Report unavailable right now.' });
+      return res.json({ source: 'EPA ECHO DFR', dfr });
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  return res.status(400).json({ error: 'Unsupported detail type.' });
+});
 
 function hydrateFromDailySnapshot() {
   try {
@@ -557,10 +782,11 @@ function mapHfOshaRowToProfile(row, cfg, idx) {
     willful > 0 ? 'Willful' : repeat > 0 ? 'Repeat' : serious > 0 ? 'Serious' : 'Other';
 
   const standardsRaw = String(row['Standards cited'] || '').trim();
-  const standardsList = standardsRaw
-    ? standardsRaw.split(/\s*;\s*/).filter(Boolean).slice(0, 4)
+  const allStandardsRaw = standardsRaw
+    ? standardsRaw.split(/\s*;\s*/).map((s) => s.trim()).filter(Boolean)
     : [];
-  const primaryCode = standardsList[0] ? `29 CFR ${standardsList[0].replace(/^29\s*CFR\s*/i, '')}` : 'OSHA Inspection';
+  const standardsFormatted = allStandardsRaw.map((s) => (/^29\s*CFR/i.test(s) ? s.replace(/\s+/g, ' ') : `29 CFR ${s}`));
+  const primaryCode = standardsFormatted[0] || 'OSHA Inspection';
   const opened = String(row.Opened || 'N/A').trim();
   const closed = String(row.Closed || '').trim();
   const latestCited = String(row['Latest citation issued'] || opened).trim();
@@ -571,13 +797,19 @@ function mapHfOshaRowToProfile(row, cfg, idx) {
   const city = String(row.City || '').trim();
   const industry = String(row.Industry || 'General Industry').trim();
   const inspType = String(row['Inspection type'] || 'Inspection').trim();
+  const inspScope = String(row.Scope || 'N/A').trim();
+  const inspFocus = String(row.Focus || 'Safety').trim();
+  const ownership = String(row.Ownership || 'Private').trim();
+  const estName = String(row.Establishment || 'OSHA Inspected Employer').trim();
 
   return {
     id: `${cfg.idPrefix}-${inspNum || idx}`,
+    slug: buildCompanySlug(estName, stateCode, inspNum || idx),
+    inspectionNumber: inspNum,
     isLive: true,
     oshaLayer: cfg.layerLabel,
     dataFreshness: cfg.sourceTag,
-    name: String(row.Establishment || 'OSHA Inspected Employer').trim(),
+    name: estName,
     city,
     state: stateCode,
     stateName: ALLOWED_STATES.get(stateCode) || stateCode,
@@ -586,16 +818,40 @@ function mapHfOshaRowToProfile(row, cfg, idx) {
     website: safeOshaUrl,
     industry,
     naics: String(row.NAICS || 'N/A').trim(),
-    employeeEstimate: employees > 0 ? `${employees.toLocaleString('en-US')} employees at site` : String(row.Ownership || 'OSHA Record'),
-    overview: `${cfg.layerLabel} (${inspType}, ${String(row.Focus || 'Safety')}) — ${totalVio} violation(s): ${willful} willful, ${repeat} repeat, ${serious} serious, ${other} other. Source: ${cfg.sourceTag}.`,
+    employeeEstimate: employees > 0 ? `${employees.toLocaleString('en-US')} employees at site (${ownership})` : ownership,
+    overview: `${cfg.layerLabel} (${inspType} · ${inspScope} · ${inspFocus}) — ${totalVio} violation(s): ${willful} willful, ${repeat} repeat, ${serious} serious, ${other} other. Inspection #${inspNum || 'N/A'}, opened ${opened}${closed ? `, closed ${closed}` : ' (open)'}.`,
     recommendedBuyers: ['Safety & EHS Consultants', 'Commercial Insurance Brokers', 'Industrial Equipment & PPE'],
+    govDetails: {
+      agency: 'OSHA',
+      sourceSystem: cfg.sourceTag,
+      inspectionNumber: inspNum,
+      oshaDetailUrl: safeOshaUrl,
+      establishment: estName,
+      city,
+      state: stateCode,
+      ownership,
+      employeesAtSite: employees,
+      naicsCode: String(row.NAICS || 'N/A').trim(),
+      naicsIndustry: industry,
+      inspectionType: inspType,
+      inspectionScope: inspScope,
+      inspectionFocus: inspFocus,
+      openedDate: opened,
+      closedDate: closed || 'Open / Pending',
+      latestCitationDate: latestCited || opened,
+      initialPenaltyUsd: initialPen,
+      currentPenaltyUsd: currentPen,
+      totalViolations: totalVio,
+      breakdown: { willful, repeat, serious, other },
+      standardsCited: standardsFormatted,
+    },
     violations: [
       {
         id: `${cfg.idPrefix}-v-${inspNum || idx}`,
         agency: 'OSHA',
         caseNumber: inspNum ? `OSHA-${inspNum}` : `OSHA-ROW-${idx}`,
         code: primaryCode,
-        statuteTitle: `${cfg.layerLabel}: ${standardsList.length > 0 ? standardsList.join(', ') : `${inspType} inspection`}`,
+        statuteTitle: `${cfg.layerLabel}: ${standardsFormatted.slice(0, 4).join(', ') || `${inspType} inspection`}`,
         severity,
         penaltyUsd,
         issuedDate: latestCited || opened,
@@ -704,6 +960,7 @@ async function fetchOshaNewsCached(signal) {
 
       return {
         id: `osha-news-${slugId}-${idx}`,
+        slug: buildCompanySlug(companyName, loc.state, `${item.date}-${idx}`),
         isLive: true,
         oshaLayer: 'Live Release',
         dataFreshness: 'osha.gov live news releases (cached 30 min)',
@@ -725,6 +982,18 @@ async function fetchOshaNewsCached(signal) {
         employeeEstimate: 'OSHA Enforcement Release',
         overview: item.title,
         recommendedBuyers: ['Safety & EHS Consultants', 'Commercial Insurance Brokers', 'Industrial Equipment & PPE'],
+        govDetails: {
+          agency: 'OSHA',
+          sourceSystem: 'OSHA Official Enforcement Release (osha.gov)',
+          releaseDate: item.date,
+          newsReleaseUrl: item.url,
+          headline: item.title,
+          city: loc.city,
+          state: loc.state,
+          severityClassified: severity,
+          proposedPenaltyUsd: penaltyUsd,
+          officialExcerpts: paragraphs.slice(0, 4),
+        },
         violations: [
           {
             id: `osha-nr-v-${idx}`,
@@ -1117,10 +1386,12 @@ for (const g of SHARED_GUIDES) {
 
 function clampWordBoundary(str, maxLen) {
   const clean = String(str || '').replace(/\s+/g, ' ').trim();
-  if (clean.length <= maxLen) return clean;
+  if (clean.length <= maxLen) return clean.replace(/[,;:\-]+$/, '').trim();
   const sliced = clean.slice(0, maxLen - 1);
   const lastSpace = sliced.lastIndexOf(' ');
-  return (lastSpace > Math.floor(maxLen * 0.6) ? sliced.slice(0, lastSpace) : sliced).trim();
+  return (lastSpace > Math.floor(maxLen * 0.6) ? sliced.slice(0, lastSpace) : sliced)
+    .replace(/[,;:\-]+$/, '')
+    .trim();
 }
 
 function buildSeoTitle(primary, fallbackShort) {
@@ -1270,6 +1541,8 @@ function renderSeoShell({
     <div class="site-footer-links">
       <a href="/">Home</a>
       <a href="/directory">All 50 States &amp; Codes</a>
+      <a href="/top-fines-2027">2027 Top Fines</a>
+      <a href="/osha-top-10-2027">2027 OSHA Top Standards</a>
       <a href="/sources">Data Sources &amp; Attribution</a>
       <a href="/sources#privacy">Privacy Policy</a>
       <a href="/sources#terms">Terms of Use</a>
@@ -1378,17 +1651,125 @@ function renderAllCodeGuidesGrid(activeSlug) {
   }).join('');
 }
 
+function renderCompanyCell(c) {
+  const href = c.slug ? `/company/${escapeHtml(c.slug)}` : '';
+  const titleHtml = href ? `<a href="${href}">${escapeHtml(c.name)}</a>` : escapeHtml(c.name);
+  const officialLink = c.website && /^https?:\/\//i.test(c.website)
+    ? ` · <a href="${escapeHtml(c.website)}" target="_blank" rel="noopener noreferrer" class="docket-note">Official Docket ↗</a>`
+    : '';
+  return `<div class="cell-title">${titleHtml}</div><div class="cell-sub">${escapeHtml(c.industry)}${officialLink}</div>`;
+}
+
+function getSnapshotEpaProfiles() {
+  const bySlug = new Map();
+  if (Array.isArray(epaNationalCache.facilities)) {
+    for (const f of epaNationalCache.facilities) {
+      const st = String(f.FacState || '').trim().toUpperCase();
+      if (!ALLOWED_STATES.has(st)) continue;
+      const p = mapEpaFacilityToProfile(f, st);
+      if (p.slug && !bySlug.has(p.slug)) bySlug.set(p.slug, p);
+    }
+  }
+  for (const [key, entry] of epaStateCache.entries()) {
+    if (!key.endsWith(':0:25') || !Array.isArray(entry.records)) continue;
+    for (const p of entry.records) {
+      if (p.slug && !bySlug.has(p.slug)) bySlug.set(p.slug, p);
+    }
+  }
+  return Array.from(bySlug.values());
+}
+
+async function getSitemapCompanies(signal) {
+  const epaList = getSnapshotEpaProfiles();
+  const extraPromises = [];
+  if (hfOshaCache.repeat.records.length === 0) {
+    extraPromises.push(fetchHfOshaLayer('repeat', signal).catch(() => []));
+  }
+  if (hfOshaCache.smallMid.records.length === 0) {
+    extraPromises.push(fetchHfOshaLayer('smallMid', signal).catch(() => []));
+  }
+  if (extraPromises.length > 0) {
+    await Promise.race([
+      Promise.allSettled(extraPromises),
+      new Promise((resolve) => setTimeout(resolve, 4500)),
+    ]);
+  }
+  const bySlug = new Map();
+  for (const c of epaList) {
+    if (c.slug) bySlug.set(c.slug, c);
+  }
+  for (const c of oshaNewsCache.records || []) {
+    if (c.slug && !bySlug.has(c.slug)) bySlug.set(c.slug, c);
+  }
+  for (const c of hfOshaCache.repeat.records || []) {
+    if (c.slug && !bySlug.has(c.slug)) bySlug.set(c.slug, c);
+  }
+  const topSmall = [...(hfOshaCache.smallMid.records || [])]
+    .filter((c) => (c.violations[0]?.penaltyUsd || 0) > 0)
+    .sort((a, b) => (b.violations[0]?.penaltyUsd || 0) - (a.violations[0]?.penaltyUsd || 0))
+    .slice(0, 180);
+  for (const c of topSmall) {
+    if (c.slug && !bySlug.has(c.slug)) bySlug.set(c.slug, c);
+  }
+  return Array.from(bySlug.values()).slice(0, 650);
+}
+
+async function findCompanyBySlug(targetSlug, signal) {
+  const cleanSlug = String(targetSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
+  if (!cleanSlug) return null;
+
+  // 1. Check in-memory EPA snapshot + cached EPA state lists immediately
+  const epaPool = getSnapshotEpaProfiles();
+  const epaHit = epaPool.find((c) => c.slug === cleanSlug);
+  if (epaHit) return epaHit;
+
+  // 2. Check warm OSHA caches
+  const warmOsha = [
+    ...(oshaNewsCache.records || []),
+    ...(hfOshaCache.repeat.records || []),
+    ...(hfOshaCache.smallMid.records || []),
+  ];
+  const warmHit = warmOsha.find((c) => c.slug === cleanSlug);
+  if (warmHit) return warmHit;
+
+  // 3. Load cold OSHA layers on demand (cached 6h once fetched)
+  const [rpRes, smRes, newsRes] = await Promise.allSettled([
+    hfOshaCache.repeat.records.length > 0 ? Promise.resolve(hfOshaCache.repeat.records) : fetchHfOshaLayer('repeat', signal),
+    hfOshaCache.smallMid.records.length > 0 ? Promise.resolve(hfOshaCache.smallMid.records) : fetchHfOshaLayer('smallMid', signal),
+    oshaNewsCache.records.length > 0 ? Promise.resolve({ records: oshaNewsCache.records }) : fetchOshaNewsCached(signal),
+  ]);
+  const loadedPool = [
+    ...(rpRes.status === 'fulfilled' ? rpRes.value : []),
+    ...(smRes.status === 'fulfilled' ? smRes.value : []),
+    ...(newsRes.status === 'fulfilled' ? newsRes.value.records || [] : []),
+  ];
+  return loadedPool.find((c) => c.slug === cleanSlug) || null;
+}
+
 app.get('/robots.txt', (req, res) => {
   const base = safeBaseUrl(req);
   res.type('text/plain').send(`User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${base}/sitemap.xml\n`);
 });
 
-app.get('/sitemap.xml', (req, res) => {
+app.get('/sitemap.xml', async (req, res) => {
   const base = safeBaseUrl(req);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  let companies = [];
+  try {
+    companies = await getSitemapCompanies(controller.signal);
+  } catch (_e) {
+    companies = getSnapshotEpaProfiles();
+  } finally {
+    clearTimeout(timeout);
+  }
+
   const urls = [
-    { loc: `${base}/`, lastmod: lastRealDataDate, changefreq: 'weekly', priority: '1.0' },
-    { loc: `${base}/directory`, lastmod: lastRealDataDate, changefreq: 'weekly', priority: '0.9' },
-    { loc: `${base}/sources`, lastmod: '2026-12-28', changefreq: 'monthly', priority: '0.5' },
+    { loc: `${base}/`, lastmod: lastRealDataDate, changefreq: 'daily', priority: '1.0' },
+    { loc: `${base}/directory`, lastmod: lastRealDataDate, changefreq: 'daily', priority: '0.9' },
+    { loc: `${base}/top-fines-2027`, lastmod: lastRealDataDate, changefreq: 'daily', priority: '0.9' },
+    { loc: `${base}/osha-top-10-2027`, lastmod: lastRealDataDate, changefreq: 'weekly', priority: '0.9' },
+    { loc: `${base}/sources`, lastmod: lastRealDataDate, changefreq: 'monthly', priority: '0.5' },
     ...Array.from(STATE_BY_SLUG.keys()).map((s) => ({
       loc: `${base}/state/${s}`,
       lastmod: lastRealDataDate,
@@ -1401,10 +1782,16 @@ app.get('/sitemap.xml', (req, res) => {
       changefreq: 'weekly',
       priority: '0.8',
     })),
+    ...companies.map((c) => ({
+      loc: `${base}/company/${c.slug}`,
+      lastmod: lastRealDataDate,
+      changefreq: 'weekly',
+      priority: '0.7',
+    })),
   ];
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/2000/svg" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n${urls
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n${urls
     .map((u) => `  <url><loc>${escapeHtml(u.loc)}</loc><lastmod>${escapeHtml(u.lastmod)}</lastmod><changefreq>${u.changefreq}</changefreq><priority>${u.priority}</priority></url>`)
-    .join('\n')}\n</urlset>`.replace('http://www.w3.org/2000/svg', 'http://www.sitemaps.org/schemas/sitemap/0.9');
+    .join('\n')}\n</urlset>`;
   res.setHeader('Cache-Control', 'public, max-age=3600');
   res.type('application/xml').send(xml);
 });
@@ -1453,7 +1840,7 @@ app.get('/directory', async (req, res) => {
           ? `<a href="/state/${escapeHtml(stSlug)}">${escapeHtml([c.city, c.state].filter(Boolean).join(', '))}</a>`
           : escapeHtml([c.city, c.state].filter(Boolean).join(', '));
         return `<tr>
-          <td><div class="cell-title">${escapeHtml(c.name)}</div><div class="cell-sub">${escapeHtml(c.industry)}</div></td>
+          <td>${renderCompanyCell(c)}</td>
           <td><span class="stamp ${ag === 'OSHA' ? 'stamp-osha' : 'stamp-epa'}">${escapeHtml(ag)}</span> <span class="mono" style="margin-left:6px;font-size:12px;">${escapeHtml(v.code || '')}</span></td>
           <td>${stateLink}</td>
           <td class="mono">${escapeHtml(v.issuedDate || 'N/A')}</td>
@@ -1490,34 +1877,56 @@ app.get('/directory', async (req, res) => {
       }).join('')
     : '<p class="docket-note">Select any state below to inspect regional enforcement metrics.</p>';
 
+  const dirFaqs = [
+    {
+      q: 'How do you look up a company’s OSHA violations or EPA fines in 2027?',
+      a: 'Search any company name, 29 CFR standard, or EPA statute in the PenaltyIndex live feed, or browse the state directories and company pages below to inspect exact inspection numbers, FRS Registry IDs, and settlement totals.',
+    },
+    {
+      q: 'Are OSHA inspection records and EPA ECHO enforcement fines public record?',
+      a: 'Yes. US EPA ECHO facility enforcement data (echodata.epa.gov) and US Department of Labor OSHA inspection citations and press releases (osha.gov) are public records accessible without paywalls or logins.',
+    },
+    {
+      q: 'What official government fields appear on each company profile page?',
+      a: 'EPA company pages show Registry ID, compliance status, quarters in non-compliance, formal action counts, CAA/CWA/RCRA penalty splits, active permits, settlements, notices, and TRI chemical releases. OSHA pages show inspection number, ownership, site employees, inspection scope/focus, initial vs. current penalties, severity counts, and every cited 29 CFR code.',
+    },
+  ];
+
   const html = renderSeoShell({
-    title: 'OSHA & EPA Fines by State (All 50 + Codes) | PenaltyIndex',
-    description: 'Lookup EPA environmental fines and OSHA citations across all 50 US states and 10 major 29 CFR & EPA statutes. Free public records and CSV downloads.',
+    title: '2027 OSHA & EPA Fines by State (All 50) | PenaltyIndex',
+    description: 'Search 2027 US EPA environmental fines and OSHA citations across all 50 states, 29 CFR standards, and individual company dockets with free CSV downloads.',
     canonicalUrl,
     breadcrumbs: [
       { label: 'Home', href: '/' },
       { label: 'All 50 States & Codes' },
     ],
-    jsonLd: {
-      '@context': 'https://schema.org',
-      '@type': 'CollectionPage',
-      name: 'PenaltyIndex National EPA & OSHA Directory',
-      url: canonicalUrl,
-      isAccessibleForFree: true,
-    },
+    jsonLd: [
+      {
+        '@context': 'https://schema.org',
+        '@type': 'CollectionPage',
+        name: 'PenaltyIndex 2027 National EPA & OSHA Directory',
+        url: canonicalUrl,
+        isAccessibleForFree: true,
+      },
+      toFaqJsonLd(dirFaqs),
+    ],
     bodyHtml: `
       <div class="page-header">
         <div>
-          <h1 class="page-title">All 50 States &amp; Violation Code Guides</h1>
-          <p class="page-subtitle">Direct public index of US EPA ECHO environmental penalties and 3-layer OSHA workplace safety citations across all 50 states and top federal statutes.</p>
+          <h1 class="page-title">All 50 States &amp; Violation Code Guides (2027)</h1>
+          <p class="page-subtitle">Free public US EPA ECHO environmental penalties and 3-layer OSHA workplace safety citations across all 50 states, company dockets, and top federal statutes.</p>
         </div>
-        <a href="/" class="btn btn-primary" style="text-decoration:none;">Launch Live Search →</a>
+        <div class="source-controls">
+          <a href="/top-fines-2027" class="btn btn-secondary" style="text-decoration:none;">2027 Top Fines</a>
+          <a href="/osha-top-10-2027" class="btn btn-secondary" style="text-decoration:none;">OSHA Top Standards</a>
+          <a href="/" class="btn btn-primary" style="text-decoration:none;">Launch Live Search →</a>
+        </div>
       </div>
       <section class="kpi-strip">
         <div class="kpi-cell"><div class="kpi-label">State Directories</div><div class="kpi-value">50</div><div class="kpi-sub">All US jurisdictions indexed</div></div>
         <div class="kpi-cell"><div class="kpi-label">Statute Guides</div><div class="kpi-value">${SHARED_GUIDES.length}</div><div class="kpi-sub">OSHA 29 CFR &amp; EPA laws</div></div>
         <div class="kpi-cell"><div class="kpi-label">Snapshot Penalties</div><div class="kpi-value">${escapeHtml(fmtUsd(snapshotTotalUsd))}</div><div class="kpi-sub">Across ${recentRecords.length} listed cases</div></div>
-        <div class="kpi-cell"><div class="kpi-label">Refresh Cadence</div><div class="kpi-value" style="font-size:20px;">Daily</div><div class="kpi-sub">EPA ECHO &amp; OSHA releases</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Refresh Cadence</div><div class="kpi-value" style="font-size:20px;">Daily</div><div class="kpi-sub">Last sync ${escapeHtml(lastRealDataDate)}</div></div>
       </section>
       <div class="form-two">
         <section class="panel panel-pad">
@@ -1526,12 +1935,12 @@ app.get('/directory', async (req, res) => {
           <div class="chart-grid">${dirStateBarsHtml}</div>
         </section>
         <section class="panel panel-pad">
-          <h2 class="panel-title" style="margin-bottom:6px;">Data Coverage &amp; Verification</h2>
+          <h2 class="panel-title" style="margin-bottom:6px;">2027 Research Hubs &amp; Coverage</h2>
           <p class="panel-desc" style="margin-bottom:10px;">Zero paywalls, accounts, or gated exports.</p>
           <div class="kv-list">
-            <div class="kv-row"><span class="kv-label">EPA ECHO Feed</span><span class="kv-val mono">echodata.epa.gov</span></div>
-            <div class="kv-row"><span class="kv-label">OSHA Releases</span><span class="kv-val mono">osha.gov/newsreleases</span></div>
-            <div class="kv-row"><span class="kv-label">Small/Mid &amp; Repeat</span><span class="kv-val">2,700+ cited OSHA rows</span></div>
+            <div class="kv-row"><span class="kv-label">2027 Top Fines</span><a href="/top-fines-2027" class="kv-val">Largest EPA &amp; OSHA Fines →</a></div>
+            <div class="kv-row"><span class="kv-label">2027 Top Cited</span><a href="/osha-top-10-2027" class="kv-val">OSHA Most Cited 29 CFR Standards →</a></div>
+            <div class="kv-row"><span class="kv-label">EPA ECHO + DFR</span><span class="kv-val mono">echodata.epa.gov</span></div>
             <div class="kv-row"><span class="kv-label">Last Data Sync</span><span class="kv-val mono">${escapeHtml(lastRealDataDate)}</span></div>
           </div>
         </section>
@@ -1554,7 +1963,8 @@ app.get('/directory', async (req, res) => {
             <tbody>${rowsHtml}</tbody>
           </table>
         </div>
-      </section>`,
+      </section>
+      ${renderFaqSection(dirFaqs)}`,
   });
 
   if (recentRecords.length > 0) {
@@ -1657,15 +2067,12 @@ app.get('/state/:slug', async (req, res) => {
         const ag = String(v.agency || 'EPA').toUpperCase();
         const stampCls = ag === 'OSHA' ? 'stamp-osha' : 'stamp-epa';
         const penCls = pen >= 100000 ? 'penalty-val penalty-major' : 'penalty-val';
-        const link = c.website && /^https?:\/\//i.test(c.website)
-          ? `<a href="${escapeHtml(c.website)}" target="_blank" rel="noopener noreferrer">${escapeHtml(c.name)}</a>`
-          : escapeHtml(c.name);
         const matchingGuide = GUIDE_BY_SLUG.get(slugify(v.code || ''));
         const codeHtml = matchingGuide
           ? `<a href="/code/${escapeHtml(slugify(matchingGuide.code))}" class="mono" style="margin-left:6px;font-size:12px;">${escapeHtml(v.code)}</a>`
           : `<span class="mono" style="margin-left:6px;font-size:12px;">${escapeHtml(v.code || '')}</span>`;
         return `<tr>
-          <td><div class="cell-title">${link}</div><div class="cell-sub">${escapeHtml(c.industry)}</div></td>
+          <td>${renderCompanyCell(c)}</td>
           <td><span class="stamp ${stampCls}">${escapeHtml(ag)}</span>${codeHtml}</td>
           <td>${escapeHtml([c.city, c.state].filter(Boolean).join(', '))}</td>
           <td class="mono">${escapeHtml(v.issuedDate || 'N/A')}</td>
@@ -1683,14 +2090,14 @@ app.get('/state/:slug', async (req, res) => {
     : `<span class="docket-note">Browse all federal CFR and EPA guides below.</span>`;
 
   const title = buildSeoTitle(
-    `${entry.name} EPA & OSHA Fines & Lookup (${entry.code}) | PenaltyIndex`,
+    `${entry.name} EPA & OSHA Fines 2027 (${entry.code}) | PenaltyIndex`,
     `${entry.name} EPA & OSHA Fines (${entry.code}) | PenaltyIndex`
   );
   const description = buildSeoDescription(
     all.length > 0 && totalUsd > 0
-      ? `${fmtUsd(totalUsd)} in ${entry.name} (${entry.code}) EPA & OSHA fines across ${all.length} cited employers. Search records, codes & export free CSV.`
-      : `Lookup ${entry.name} (${entry.code}) EPA facility penalties and OSHA safety citations. Browse cited companies and export free CSV records.`,
-    `${all.length} ${entry.name} EPA & OSHA enforcement records (${fmtUsd(totalUsd)}). Free company lookup & CSV.`
+      ? `${fmtUsd(totalUsd)} in ${entry.name} (${entry.code}) EPA & OSHA fines across ${all.length} cited employers in 2027. Search company dockets, codes & free CSV.`
+      : `Lookup 2027 ${entry.name} (${entry.code}) EPA facility penalties and OSHA safety citations. Browse cited companies and export free CSV records.`,
+    `Browse ${all.length} ${entry.name} (${entry.code}) EPA & OSHA fine records totaling ${fmtUsd(totalUsd)} in 2027. Free company dockets & CSV exports.`
   );
 
   const industryPenMap = new Map();
@@ -1865,12 +2272,12 @@ app.get('/code/:slug', async (req, res) => {
   const faqs = buildCodeFaqItems(guide, matching.length, topStates);
 
   const title = buildSeoTitle(
-    `${guide.code} Fines & Cited Companies | PenaltyIndex`,
+    `${guide.code} Fines & 2027 Cited Sites | PenaltyIndex`,
     `${guide.code} Fines & Guide | PenaltyIndex`
   );
   const cleanShortTitle = String(guide.shortTitle || '').replace(/\s*\([^)]*\)/g, '').trim();
   const description = buildSeoDescription(
-    `Fines: ${guide.typicalFineRange}. View ${matching.length} cited employers, inspection triggers & abatement rules for ${guide.code} (${cleanShortTitle}).`,
+    `2027 Fines: ${guide.typicalFineRange}. View ${matching.length} cited employers, inspection triggers & abatement rules for ${guide.code} (${cleanShortTitle}).`,
     `Fines: ${guide.typicalFineRange}. View ${matching.length} cited employers & triggers for ${guide.code}.`
   );
   const triggersHtml = (guide.commonTriggers || [])
@@ -1891,11 +2298,8 @@ app.get('/code/:slug', async (req, res) => {
         const locHtml = stSlug && STATE_BY_SLUG.has(stSlug)
           ? `<a href="/state/${escapeHtml(stSlug)}">${escapeHtml([c.city, c.state].filter(Boolean).join(', '))}</a>`
           : escapeHtml([c.city, c.state].filter(Boolean).join(', '));
-        const nameHtml = c.website && /^https?:\/\//i.test(c.website)
-          ? `<a href="${escapeHtml(c.website)}" target="_blank" rel="noopener noreferrer">${escapeHtml(c.name)}</a>`
-          : escapeHtml(c.name);
         return `<tr>
-          <td><div class="cell-title">${nameHtml}</div><div class="cell-sub">${escapeHtml(c.industry)}</div></td>
+          <td>${renderCompanyCell(c)}</td>
           <td>${locHtml}</td>
           <td class="mono">${escapeHtml(v.issuedDate || 'N/A')}</td>
           <td class="right ${pen >= 100000 ? 'penalty-val penalty-major' : 'penalty-val'}">${escapeHtml(fmtUsd(pen))}</td>
@@ -1986,6 +2390,648 @@ app.get('/code/:slug', async (req, res) => {
   if (matching.length > 0) {
     seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
   }
+  res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+  res.type('html').send(html);
+});
+
+app.get('/company/:slug', async (req, res) => {
+  const slug = String(req.params.slug || '').toLowerCase();
+  const base = safeBaseUrl(req);
+  const canonicalUrl = `${base}/company/${slugify(slug)}`;
+
+  const cachedPage = seoHtmlCache.get(canonicalUrl);
+  if (cachedPage && Date.now() - cachedPage.ts < SEO_CACHE_TTL_MS) {
+    res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+    return res.type('html').send(cachedPage.html);
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 14000);
+  let company = null;
+  let dfr = null;
+  try {
+    company = await findCompanyBySlug(slug, controller.signal);
+    if (company && company.registryId) {
+      dfr = await fetchEpaDfrDetails(company.registryId, controller.signal);
+    }
+  } catch (_e) {
+    // Graceful render even if live EPA DFR enrichment times out
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!company) {
+    const html404 = renderSeoShell({
+      title: 'Company Enforcement Record Not Found | PenaltyIndex',
+      description: 'Search the free 2027 US EPA ECHO and OSHA enforcement directory across all 50 states to locate active company fine records.',
+      canonicalUrl,
+      breadcrumbs: [
+        { label: 'Home', href: '/' },
+        { label: 'Directory', href: '/directory' },
+        { label: 'Record Not Found' },
+      ],
+      bodyHtml: `<section class="panel panel-pad">
+        <h1 class="page-title">Enforcement Record Not Found</h1>
+        <p class="page-subtitle" style="margin-top:8px;">This facility or inspection slug is not in the current snapshot cache. Search all 50 states directly in the directory.</p>
+        <div class="source-controls" style="margin-top:16px;">
+          <a href="/directory" class="btn btn-primary" style="text-decoration:none;">Browse All 50 States &amp; Codes</a>
+          <a href="/top-fines-2027" class="btn btn-secondary" style="text-decoration:none;">View 2027 Top Fines</a>
+        </div>
+      </section>`,
+    });
+    return res.status(404).type('html').send(html404);
+  }
+
+  const gov = company.govDetails || {};
+  const totalPen = company.violations.reduce((s, v) => s + (v.penaltyUsd || 0), 0);
+  const topV = [...company.violations].sort((a, b) => (b.penaltyUsd || 0) - (a.penaltyUsd || 0))[0] || {};
+  const isEpa = gov.agency === 'EPA' || Boolean(company.registryId);
+  const agencyLabel = isEpa ? 'EPA ECHO' : 'OSHA';
+  const stSlug = STATE_BY_SLUG.has(slugify(company.stateName || '')) ? slugify(company.stateName) : '';
+  const locText = [company.city, company.state].filter(Boolean).join(', ') || company.stateName;
+  const officialUrl = company.website && /^https?:\/\//i.test(company.website) ? company.website : '';
+
+  const kvRow = (label, val, mono = false) =>
+    `<div class="kv-row"><span class="kv-label">${escapeHtml(label)}</span><span class="kv-val${mono ? ' mono' : ''}">${escapeHtml(String(val ?? 'N/A'))}</span></div>`;
+
+  let govLedgerHtml = '';
+  let epaExtraTablesHtml = '';
+  let oshaStandardsHtml = '';
+
+  if (isEpa) {
+    const flags = [];
+    if (gov.programFlags?.air) flags.push('CAA (Air)');
+    if (gov.programFlags?.water) flags.push('CWA / NPDES (Water)');
+    if (gov.programFlags?.waste) flags.push('RCRA (Hazardous Waste)');
+    if (gov.programFlags?.tri) flags.push('TRI (Toxic Release)');
+
+    govLedgerHtml = `
+      <div class="form-two">
+        <div class="kv-list">
+          ${kvRow('FRS Registry ID', gov.registryId || company.registryId, true)}
+          ${kvRow('Source Database', gov.sourceSystem || 'EPA ECHO (FRS / ICIS)')}
+          ${dfr?.county || dfr?.epaRegion ? kvRow('County / EPA Region', [dfr.county, dfr.epaRegion ? `Region ${dfr.epaRegion}` : ''].filter(Boolean).join(' · ')) : ''}
+          ${kvRow('Compliance Status', gov.complianceStatus || 'Active Registry')}
+          ${kvRow('Significant Non-Compliance', gov.significantNonCompliance ? 'Yes (SNC / HPV)' : 'No')}
+          ${kvRow('Quarters in NC (3-Yr)', `${gov.qtrsWithNC ?? 0} quarter(s)`, true)}
+          ${kvRow('Last Inspection Date', gov.lastInspectionDate || 'N/A', true)}
+        </div>
+        <div class="kv-list">
+          ${kvRow('5-Year Total Penalties', fmtUsd(gov.totalPenaltiesUsd ?? totalPen), true)}
+          ${kvRow('Penalty Count (5-Yr)', String(gov.penaltyCount ?? company.violations.length), true)}
+          ${kvRow('Last Penalty Amt / Date', gov.lastPenaltyUsd > 0 ? `${fmtUsd(gov.lastPenaltyUsd)} (${gov.lastPenaltyDate || 'N/A'})` : (gov.lastPenaltyDate || 'N/A'), true)}
+          ${kvRow('Formal Actions (5-Yr)', `${gov.formalActionCount ?? 0} (Last: ${gov.lastFormalActionDate || 'N/A'})`, true)}
+          ${kvRow('CAA / CWA / RCRA Split', `CAA ${fmtUsd(gov.mediaPenalties?.caa)} · CWA ${fmtUsd(gov.mediaPenalties?.cwa)} · RCRA ${fmtUsd(gov.mediaPenalties?.rcra)}`, true)}
+          ${kvRow('Active EPA Programs', flags.length > 0 ? flags.join(', ') : 'General FRS')}
+          ${kvRow('All NAICS Descriptions', (gov.naicsDescriptions && gov.naicsDescriptions.length > 0) ? gov.naicsDescriptions.join(' | ') : company.industry)}
+        </div>
+      </div>`;
+
+    if (dfr) {
+      const formalRows = (dfr.formalActions || []).map((a) => `<tr>
+        <td><div class="cell-title">${escapeHtml(a.caseName)}</div><div class="cell-sub mono">${escapeHtml(a.caseId)}${a.lawSection ? ` · Sec. ${escapeHtml(a.lawSection)}` : ''}</div></td>
+        <td><span class="stamp stamp-epa">${escapeHtml(a.statute || 'EPA')}</span> <span class="docket-note">${escapeHtml(a.leadAgency || '')}</span></td>
+        <td class="mono">${escapeHtml(a.issueDate || 'N/A')}</td>
+        <td class="right mono">${escapeHtml(fmtUsd(a.federalPenaltyUsd + a.stateLocalPenaltyUsd))}</td>
+        <td class="right mono">${escapeHtml(fmtUsd(a.compActionCostUsd + a.sepCostUsd))}</td>
+      </tr>`).join('');
+
+      const permitRows = (dfr.permits || []).map((p) => `<tr>
+        <td class="mono">${escapeHtml(p.sourceId)}</td>
+        <td>${escapeHtml(p.statute || p.epaSystem)}</td>
+        <td>${escapeHtml(p.epaSystem)}</td>
+        <td>${escapeHtml(p.facilityStatus || 'Active')}</td>
+      </tr>`).join('');
+
+      const noticeRows = (dfr.notices || []).map((n) => `<tr>
+        <td class="mono">${escapeHtml(n.noticeDate || 'N/A')}</td>
+        <td><span class="stamp stamp-epa">${escapeHtml(n.statute || 'EPA')}</span></td>
+        <td>${escapeHtml(n.actionType)}</td>
+        <td>${escapeHtml(n.leadAgency)} <span class="mono docket-note">${escapeHtml(n.enfIdentifier)}</span></td>
+      </tr>`).join('');
+
+      const triBadges = (dfr.triReleases?.chemicals || [])
+        .map((ch) => `<span class="seo-chip">${escapeHtml(ch.name)}: <strong class="mono" style="margin-left:4px;">${escapeHtml(ch.latestPounds)} lbs</strong></span>`)
+        .join('');
+
+      epaExtraTablesHtml = `
+        ${formalRows ? `<section class="panel">
+          <div class="panel-head"><h2 class="panel-title">Official EPA Formal Enforcement Cases &amp; Settlements (${dfr.formalActions.length})</h2></div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Case Name &amp; ID</th><th>Statute / Lead</th><th>Date</th><th class="right">Penalty USD</th><th class="right">Compliance / SEP</th></tr></thead>
+            <tbody>${formalRows}</tbody>
+          </table></div>
+        </section>` : ''}
+        <div class="form-two">
+          ${permitRows ? `<section class="panel">
+            <div class="panel-head"><h2 class="panel-title">Active EPA Permits &amp; System IDs (${dfr.permits.length})</h2></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Source ID</th><th>Statute</th><th>System</th><th>Status</th></tr></thead>
+              <tbody>${permitRows}</tbody>
+            </table></div>
+          </section>` : ''}
+          ${noticeRows ? `<section class="panel">
+            <div class="panel-head"><h2 class="panel-title">Official Notices of Violation (${dfr.notices.length})</h2></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Date</th><th>Program</th><th>Action</th><th>Agency / ID</th></tr></thead>
+              <tbody>${noticeRows}</tbody>
+            </table></div>
+          </section>` : ''}
+        </div>
+        ${triBadges ? `<section class="panel panel-pad">
+          <h2 class="panel-title" style="margin-bottom:6px;">EPA Toxics Release Inventory (TRI) Reported Chemicals${dfr.triReleases.latestYear ? ` (${escapeHtml(dfr.triReleases.latestYear)})` : ''}</h2>
+          <p class="panel-desc" style="margin-bottom:12px;">Latest annual toxic chemical release totals filed under EPCRA Section 313 in EPA DFR.</p>
+          <div class="seo-chip-row">${triBadges}</div>
+        </section>` : ''}`;
+    }
+  } else if (gov.inspectionNumber) {
+    const bd = gov.breakdown || {};
+    govLedgerHtml = `
+      <div class="form-two">
+        <div class="kv-list">
+          ${kvRow('OSHA Inspection #', gov.inspectionNumber, true)}
+          ${kvRow('Establishment', gov.establishment || company.name)}
+          ${kvRow('Location', locText)}
+          ${kvRow('Ownership Type', gov.ownership || 'Private')}
+          ${kvRow('Employees at Site', gov.employeesAtSite > 0 ? gov.employeesAtSite.toLocaleString('en-US') : 'Not listed', true)}
+          ${kvRow('NAICS & Industry', `${gov.naicsCode || company.naics} · ${gov.naicsIndustry || company.industry}`)}
+        </div>
+        <div class="kv-list">
+          ${kvRow('Inspection Type / Scope / Focus', `${gov.inspectionType} · ${gov.inspectionScope} · ${gov.inspectionFocus}`)}
+          ${kvRow('Opened / Closed Date', `${gov.openedDate || 'N/A'} → ${gov.closedDate || 'Open'}`, true)}
+          ${kvRow('Latest Citation Issued', gov.latestCitationDate || topV.issuedDate || 'N/A', true)}
+          ${kvRow('Initial Proposed Penalty', fmtUsd(gov.initialPenaltyUsd), true)}
+          ${kvRow('Current Penalty', fmtUsd(gov.currentPenaltyUsd), true)}
+          ${kvRow('Violations Breakdown', `${gov.totalViolations || 0} total (${bd.willful || 0} Willful · ${bd.repeat || 0} Repeat · ${bd.serious || 0} Serious · ${bd.other || 0} Other)`, true)}
+        </div>
+      </div>`;
+
+    const citedList = Array.isArray(gov.standardsCited) ? gov.standardsCited : [];
+    if (citedList.length > 0) {
+      oshaStandardsHtml = `
+        <div style="margin-top:14px;">
+          <div class="field-label" style="margin-bottom:8px;">All Cited 29 CFR Standards (${citedList.length})</div>
+          <div class="seo-chip-row">
+            ${citedList.map((std) => {
+              const guideMatch = SHARED_GUIDES.find((g) => std.startsWith(g.code));
+              return guideMatch
+                ? `<a href="/code/${escapeHtml(slugify(guideMatch.code))}" class="seo-chip mono">${escapeHtml(std)} (${escapeHtml(guideMatch.shortTitle)}) →</a>`
+                : `<span class="seo-chip mono">${escapeHtml(std)}</span>`;
+            }).join('')}
+          </div>
+        </div>`;
+    }
+  } else {
+    govLedgerHtml = `
+      <div class="kv-list">
+        ${kvRow('Source Feed', gov.sourceSystem || 'OSHA Official Enforcement Release')}
+        ${kvRow('Release Date', gov.releaseDate || topV.issuedDate || 'N/A', true)}
+        ${kvRow('Location', locText)}
+        ${kvRow('Severity Classification', gov.severityClassified || topV.severity || 'Serious')}
+        ${kvRow('Proposed Penalty', totalPen > 0 ? fmtUsd(totalPen) : 'See Official Release', true)}
+      </div>
+      ${Array.isArray(gov.officialExcerpts) && gov.officialExcerpts.length > 0 ? `<div style="margin-top:14px;">
+        <div class="field-label" style="margin-bottom:8px;">Official OSHA Release Excerpts</div>
+        ${gov.officialExcerpts.map((p) => `<p class="docket-body" style="margin-bottom:8px;">${escapeHtml(p)}</p>`).join('')}
+      </div>` : ''}`;
+  }
+
+  const citationCardsHtml = company.violations.map((v) => {
+    const gMatch = SHARED_GUIDES.find((g) => g.code === v.code || (v.code && v.code.startsWith(g.code)));
+    return `<article class="violation-item">
+      <div style="display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;">
+        <div>
+          <div class="stamp-row">
+            <span class="stamp ${v.agency === 'OSHA' ? 'stamp-osha' : 'stamp-epa'}">${escapeHtml(v.agency)}</span>
+            <span class="mono docket-note">${escapeHtml(v.code)} · ${escapeHtml(v.caseNumber)}</span>
+          </div>
+          <h3 style="margin-top:6px;font-size:16px;">${escapeHtml(v.statuteTitle)}</h3>
+        </div>
+        <div style="text-align:right;">
+          <div class="penalty-val${v.penaltyUsd >= 100000 ? ' penalty-major' : ''}" style="font-size:18px;">${v.penaltyUsd > 0 ? escapeHtml(fmtUsd(v.penaltyUsd)) : 'See Release'}</div>
+          <div class="docket-note" style="margin-top:4px;">${escapeHtml(v.severity)} · ${escapeHtml(v.status)}</div>
+        </div>
+      </div>
+      <p class="docket-body" style="margin-top:10px;">${escapeHtml(v.plainEnglishSummary)}</p>
+      <div class="docket-action-box">
+        <div><strong>Compliance context:</strong> ${escapeHtml(v.requiredAction)}</div>
+        <div class="docket-action-meta">
+          <span class="mono">Issued ${escapeHtml(v.issuedDate || 'N/A')}</span>
+          ${gMatch ? `<a href="/code/${escapeHtml(slugify(gMatch.code))}">Read ${escapeHtml(gMatch.code)} Penalty Guide →</a>` : ''}
+        </div>
+      </div>
+    </article>`;
+  }).join('');
+
+  const faqs = [
+    {
+      q: `What EPA or OSHA fines are recorded for ${company.name}?`,
+      a: `Public government records list ${totalPen > 0 ? fmtUsd(totalPen) : 'an active enforcement notice'} for ${company.name} in ${locText} under ${agencyLabel} (${topV.code || 'federal enforcement'}).`,
+    },
+    {
+      q: `What is the official government ID for ${company.name}'s case?`,
+      a: isEpa
+        ? `This facility is indexed under US EPA FRS Registry ID ${company.registryId} with ${gov.formalActionCount ?? 0} formal enforcement action(s) and last inspection on ${gov.lastInspectionDate || 'N/A'}.`
+        : gov.inspectionNumber
+          ? `This site is indexed under US DOL OSHA Inspection #${gov.inspectionNumber}, opened ${gov.openedDate || 'N/A'}, covering ${gov.totalViolations || 0} cited violation(s).`
+          : `This enforcement action was published directly on osha.gov on ${topV.issuedDate || 'N/A'}.`,
+    },
+    {
+      q: `How do I verify ${company.name}'s current abatement or settlement status?`,
+      a: `Inspect the official federal docket link on this page (${officialUrl ? new URL(officialUrl).hostname : 'epa.gov / osha.gov'}) for live contest, settlement, or abatement closure updates.`,
+    },
+  ];
+
+  const shortCoName = clampWordBoundary(company.name, 26);
+  const title = buildSeoTitle(
+    `${shortCoName} (${company.state}) ${isEpa ? 'EPA' : 'OSHA'} Fines 2027 | PenaltyIndex`,
+    `${shortCoName} ${isEpa ? 'EPA' : 'OSHA'} Record | PenaltyIndex`
+  );
+  const description = buildSeoDescription(
+    `Official 2027 ${agencyLabel} record for ${company.name} in ${locText}: ${totalPen > 0 ? fmtUsd(totalPen) : 'active case'}, ${topV.code || ''}. Inspect gov IDs, citations & dockets free.`,
+    `${company.name} (${locText}) ${agencyLabel} fine record: ${totalPen > 0 ? fmtUsd(totalPen) : 'active docket'}.`
+  );
+
+  const crumbs = [
+    { label: 'Home', href: '/' },
+    { label: 'Directory', href: '/directory' },
+  ];
+  if (stSlug) crumbs.push({ label: `${company.stateName} (${company.state})`, href: `/state/${stSlug}` });
+  crumbs.push({ label: company.name });
+
+  const html = renderSeoShell({
+    title,
+    description,
+    canonicalUrl,
+    breadcrumbs: crumbs,
+    jsonLd: [
+      {
+        '@context': 'https://schema.org',
+        '@type': 'Organization',
+        name: company.name,
+        address: {
+          '@type': 'PostalAddress',
+          addressLocality: company.city || undefined,
+          addressRegion: company.state,
+          addressCountry: 'US',
+        },
+        identifier: company.registryId || gov.inspectionNumber || company.id,
+      },
+      {
+        '@context': 'https://schema.org',
+        '@type': 'WebPage',
+        name: title,
+        description,
+        url: canonicalUrl,
+        isAccessibleForFree: true,
+      },
+      toFaqJsonLd(faqs),
+    ],
+    bodyHtml: `
+      <section class="panel panel-pad">
+        <div class="profile-top">
+          <div style="flex:1;min-width:0;">
+            <div class="stamp-row" style="margin-bottom:8px;">
+              <span class="stamp ${isEpa ? 'stamp-epa' : 'stamp-osha'}">${escapeHtml(agencyLabel)}</span>
+              ${company.oshaLayer ? `<span class="stamp stamp-layer">${escapeHtml(company.oshaLayer)}</span>` : ''}
+              ${topV.severity ? `<span class="stamp stamp-serious">${escapeHtml(topV.severity)}</span>` : ''}
+            </div>
+            <h1 class="page-title">${escapeHtml(company.name)} — ${escapeHtml(locText)} ${escapeHtml(agencyLabel)} Record</h1>
+            <p class="page-subtitle" style="margin-top:8px;">${escapeHtml(company.overview)}</p>
+          </div>
+          <div class="profile-side">
+            <div>
+              <div class="kpi-label">Listed Penalty Total</div>
+              <div class="kpi-value${totalPen >= 100000 ? ' penalty-major' : ''}" style="font-size:28px;">${totalPen > 0 ? escapeHtml(fmtUsd(totalPen)) : 'See Release'}</div>
+              <div class="kpi-sub">${escapeHtml(company.dataFreshness || agencyLabel)}</div>
+            </div>
+            ${officialUrl ? `<a href="${escapeHtml(officialUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="text-decoration:none;">Verify on ${isEpa ? 'EPA ECHO' : 'OSHA.gov'} ↗</a>` : ''}
+            ${stSlug ? `<a href="/?state=${escapeHtml(company.state)}" class="btn btn-secondary" style="text-decoration:none;">Filter ${escapeHtml(company.state)} in Live App →</a>` : ''}
+          </div>
+        </div>
+      </section>
+      <section class="kpi-strip">
+        <div class="kpi-cell"><div class="kpi-label">Government ID</div><div class="kpi-value mono" style="font-size:18px;">${escapeHtml(company.registryId || gov.inspectionNumber || topV.caseNumber || company.id)}</div><div class="kpi-sub">${isEpa ? 'EPA FRS Registry' : 'OSHA Inspection / Release'}</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Status</div><div class="kpi-value" style="font-size:18px;">${escapeHtml(gov.complianceStatus || topV.status || 'Active')}</div><div class="kpi-sub">${escapeHtml(topV.severity || 'Reported')}</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Primary Code</div><div class="kpi-value mono" style="font-size:18px;">${escapeHtml(topV.code || 'Federal')}</div><div class="kpi-sub">NAICS ${escapeHtml(company.naics || 'N/A')}</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Latest Filing</div><div class="kpi-value mono" style="font-size:18px;">${escapeHtml(topV.issuedDate || 'N/A')}</div><div class="kpi-sub">${escapeHtml(locText)}</div></div>
+      </section>
+      <section class="panel panel-pad">
+        <h2 class="panel-title">Official Government Database Record</h2>
+        <p class="panel-desc" style="margin-bottom:12px;">Exact fields retrieved from ${isEpa ? 'US EPA ECHO & Detailed Facility Report (echodata.epa.gov)' : 'US DOL OSHA inspection & citation records'}.</p>
+        ${govLedgerHtml}
+        ${oshaStandardsHtml}
+      </section>
+      ${epaExtraTablesHtml}
+      <section class="panel">
+        <div class="panel-head"><h2 class="panel-title">Citation Breakdown &amp; Reference Guides (${company.violations.length})</h2></div>
+        ${citationCardsHtml}
+      </section>
+      ${renderFaqSection(faqs)}
+      <section class="panel panel-pad">
+        <h2 class="panel-title" style="margin-bottom:10px;">Related 2027 Enforcement Hubs</h2>
+        <div class="seo-chip-row">
+          ${stSlug ? `<a href="/state/${escapeHtml(stSlug)}" class="seo-chip">All ${escapeHtml(company.stateName)} Fines →</a>` : ''}
+          <a href="/top-fines-2027" class="seo-chip">2027 Largest Fines Nationwide →</a>
+          <a href="/osha-top-10-2027" class="seo-chip">2027 OSHA Top Cited Standards →</a>
+          <a href="/directory" class="seo-chip">All 50 States &amp; Codes →</a>
+        </div>
+      </section>`,
+  });
+
+  seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
+  res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+  res.type('html').send(html);
+});
+
+app.get('/top-fines-2027', async (req, res) => {
+  const base = safeBaseUrl(req);
+  const canonicalUrl = `${base}/top-fines-2027`;
+  const cachedPage = seoHtmlCache.get(canonicalUrl);
+  if (cachedPage && Date.now() - cachedPage.ts < SEO_CACHE_TTL_MS) {
+    res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+    return res.type('html').send(cachedPage.html);
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 14000);
+  let ranked = [];
+  try {
+    const [epaNat, newsRes, repeatRes] = await Promise.allSettled([
+      fetchEpaNationalSample(controller.signal),
+      fetchOshaNewsCached(controller.signal),
+      fetchHfOshaLayer('repeat', controller.signal),
+    ]);
+    const epaMapped = epaNat.status === 'fulfilled'
+      ? epaNat.value
+          .map((f) => mapEpaFacilityToProfile(f, String(f.FacState || 'US').toUpperCase()))
+          .filter((c) => ALLOWED_STATES.has(c.state) && c.violations.reduce((s, v) => s + (v.penaltyUsd || 0), 0) > 0)
+      : [];
+    const news = newsRes.status === 'fulfilled' ? (newsRes.value.records || []) : [];
+    const repeat = repeatRes.status === 'fulfilled' ? repeatRes.value : [];
+    const seen = new Set();
+    ranked = [...epaMapped, ...news, ...repeat]
+      .filter((c) => {
+        if (!c.slug || seen.has(c.slug)) return false;
+        seen.add(c.slug);
+        return c.violations.reduce((s, v) => s + (v.penaltyUsd || 0), 0) > 0;
+      })
+      .sort((a, b) =>
+        b.violations.reduce((s, v) => s + (v.penaltyUsd || 0), 0) -
+        a.violations.reduce((s, v) => s + (v.penaltyUsd || 0), 0)
+      )
+      .slice(0, 40);
+  } catch (_e) {
+    // Graceful render
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const totalUsd = ranked.reduce((s, c) => s + c.violations.reduce((a, v) => a + (v.penaltyUsd || 0), 0), 0);
+  const epaOnly = ranked.filter((c) => Boolean(c.registryId));
+  const oshaOnly = ranked.filter((c) => !c.registryId);
+  const maxFine = Math.max(1, ...ranked.slice(0, 10).map((c) => c.violations.reduce((a, v) => a + (v.penaltyUsd || 0), 0)));
+
+  const topBarsHtml = ranked.slice(0, 10).map((c) => {
+    const pen = c.violations.reduce((a, v) => a + (v.penaltyUsd || 0), 0);
+    const pct = Math.max(6, Math.round((pen / maxFine) * 100));
+    return `<div class="bar-row">
+      <a href="/company/${escapeHtml(c.slug)}" class="bar-label" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</a>
+      <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+      <span class="bar-val">${escapeHtml(fmtUsd(pen))}</span>
+    </div>`;
+  }).join('');
+
+  const rowsHtml = ranked.map((c, idx) => {
+    const v = c.violations[0] || {};
+    const pen = c.violations.reduce((a, x) => a + (x.penaltyUsd || 0), 0);
+    const ag = String(v.agency || 'EPA').toUpperCase();
+    const stSlug = STATE_BY_SLUG.has(slugify(c.stateName || '')) ? slugify(c.stateName) : '';
+    const locHtml = stSlug
+      ? `<a href="/state/${escapeHtml(stSlug)}">${escapeHtml([c.city, c.state].filter(Boolean).join(', '))}</a>`
+      : escapeHtml([c.city, c.state].filter(Boolean).join(', '));
+    return `<tr>
+      <td class="mono">#${idx + 1}</td>
+      <td>${renderCompanyCell(c)}</td>
+      <td><span class="stamp ${ag === 'OSHA' ? 'stamp-osha' : 'stamp-epa'}">${escapeHtml(ag)}</span> <span class="mono" style="margin-left:6px;font-size:12px;">${escapeHtml(v.code || '')}</span></td>
+      <td>${locHtml}</td>
+      <td class="mono">${escapeHtml(v.issuedDate || 'N/A')}</td>
+      <td class="right ${pen >= 100000 ? 'penalty-val penalty-major' : 'penalty-val'}">${escapeHtml(fmtUsd(pen))}</td>
+    </tr>`;
+  }).join('');
+
+  const faqs = [
+    {
+      q: 'What are the largest EPA and OSHA penalties tracked in 2027?',
+      a: `This 2027 leaderboard currently ranks the ${ranked.length} highest public enforcement penalties across EPA ECHO 5-year facility records, live osha.gov releases, and repeat OSHA inspections, totaling ${fmtUsd(totalUsd)}.`,
+    },
+    {
+      q: 'What is the difference between EPA 5-year penalties and OSHA proposed fines?',
+      a: 'EPA ECHO tracks 5-year cumulative federal and state civil penalties by facility (CAA, CWA, RCRA), whereas OSHA releases report initial or current citation penalties tied to a specific workplace inspection number.',
+    },
+    {
+      q: 'Can I inspect the full government docket for each ranked company?',
+      a: 'Yes. Click any company name in the table to open its full PenaltyIndex docket page with FRS Registry IDs, EPA formal settlements, OSHA severity counts, and direct links to epa.gov or osha.gov.',
+    },
+  ];
+
+  const html = renderSeoShell({
+    title: '2027 Largest EPA & OSHA Fines Nationwide | PenaltyIndex',
+    description: 'Track the largest US EPA environmental penalties and OSHA workplace fines in 2027. Inspect exact federal dockets, CFR codes, states & free CSV data.',
+    canonicalUrl,
+    breadcrumbs: [
+      { label: 'Home', href: '/' },
+      { label: 'Directory', href: '/directory' },
+      { label: '2027 Top Fines' },
+    ],
+    jsonLd: [
+      {
+        '@context': 'https://schema.org',
+        '@type': 'Dataset',
+        name: '2027 Largest US EPA & OSHA Fines',
+        url: canonicalUrl,
+        isAccessibleForFree: true,
+        license: 'https://creativecommons.org/licenses/by/4.0/',
+      },
+      toFaqJsonLd(faqs),
+    ],
+    bodyHtml: `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">2027 Largest EPA &amp; OSHA Fines Nationwide</h1>
+          <p class="page-subtitle">Real federal enforcement rankings combining US EPA ECHO major facility fines, live osha.gov enforcement releases, and severe repeat OSHA inspections.</p>
+        </div>
+        <a href="/?minPenalty=100000" class="btn btn-primary" style="text-decoration:none;">Filter $100k+ in Live App →</a>
+      </div>
+      <section class="kpi-strip">
+        <div class="kpi-cell"><div class="kpi-label">Top Ranked Entities</div><div class="kpi-value">${ranked.length}</div><div class="kpi-sub">EPA + OSHA combined</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Combined Penalties</div><div class="kpi-value">${escapeHtml(fmtUsd(totalUsd))}</div><div class="kpi-sub">Across top ${ranked.length} records</div></div>
+        <div class="kpi-cell"><div class="kpi-label">EPA / OSHA Split</div><div class="kpi-value">${epaOnly.length} / ${oshaOnly.length}</div><div class="kpi-sub">Facilities vs. inspections</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Last Synced</div><div class="kpi-value mono" style="font-size:20px;">${escapeHtml(lastRealDataDate)}</div><div class="kpi-sub">Verified public data</div></div>
+      </section>
+      <section class="panel panel-pad">
+        <h2 class="panel-title" style="margin-bottom:6px;">Top 10 Highest Listed Penalties (2027 Snapshot)</h2>
+        <p class="panel-desc" style="margin-bottom:14px;">Click any facility to view its full EPA Detailed Facility Report or OSHA citation breakdown.</p>
+        <div class="chart-grid">${topBarsHtml}</div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2 class="panel-title">Ranked Enforcement Leaderboard (${ranked.length})</h2></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Rank</th><th>Company / Facility</th><th>Agency &amp; Code</th><th>Location</th><th>Date</th><th class="right">Penalty</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table></div>
+      </section>
+      ${renderFaqSection(faqs)}`,
+  });
+
+  if (ranked.length > 0) seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
+  res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+  res.type('html').send(html);
+});
+
+app.get('/osha-top-10-2027', async (req, res) => {
+  const base = safeBaseUrl(req);
+  const canonicalUrl = `${base}/osha-top-10-2027`;
+  const cachedPage = seoHtmlCache.get(canonicalUrl);
+  if (cachedPage && Date.now() - cachedPage.ts < SEO_CACHE_TTL_MS) {
+    res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+    return res.type('html').send(cachedPage.html);
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 14000);
+  let pool = [];
+  try {
+    const [sm, rp] = await Promise.allSettled([
+      fetchHfOshaLayer('smallMid', controller.signal),
+      fetchHfOshaLayer('repeat', controller.signal),
+    ]);
+    pool = [
+      ...(rp.status === 'fulfilled' ? rp.value : []),
+      ...(sm.status === 'fulfilled' ? sm.value : []),
+    ];
+  } catch (_e) {
+    // Graceful render
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const codeStats = new Map();
+  for (const c of pool) {
+    const pen = c.violations.reduce((a, v) => a + (v.penaltyUsd || 0), 0);
+    const stds = Array.isArray(c.govDetails?.standardsCited) ? c.govDetails.standardsCited : [];
+    const seenForInsp = new Set();
+    for (const fullStd of stds) {
+      // Group to base CFR section e.g. 29 CFR 1926.501
+      const m = fullStd.match(/29\s*CFR\s*(\d+\.\d+)/i);
+      const baseCode = m ? `29 CFR ${m[1]}` : fullStd;
+      if (seenForInsp.has(baseCode)) continue;
+      seenForInsp.add(baseCode);
+      const prev = codeStats.get(baseCode) || { code: baseCode, count: 0, totalPen: 0, topCompany: c, topPen: pen };
+      prev.count += 1;
+      prev.totalPen += pen;
+      if (pen > prev.topPen) {
+        prev.topPen = pen;
+        prev.topCompany = c;
+      }
+      codeStats.set(baseCode, prev);
+    }
+  }
+
+  const topStandards = Array.from(codeStats.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 15);
+  const maxCnt = Math.max(1, ...topStandards.slice(0, 10).map((s) => s.count));
+
+  const barsHtml = topStandards.slice(0, 10).map((s) => {
+    const g = SHARED_GUIDES.find((x) => x.code === s.code);
+    const pct = Math.max(6, Math.round((s.count / maxCnt) * 100));
+    const labelHtml = g
+      ? `<a href="/code/${escapeHtml(slugify(g.code))}" class="bar-label">${escapeHtml(s.code)}</a>`
+      : `<span class="bar-label">${escapeHtml(s.code)}</span>`;
+    return `<div class="bar-row">
+      ${labelHtml}
+      <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+      <span class="bar-val">${s.count} sites</span>
+    </div>`;
+  }).join('');
+
+  const rowsHtml = topStandards.map((s, idx) => {
+    const g = SHARED_GUIDES.find((x) => x.code === s.code);
+    const codeCell = g
+      ? `<a href="/code/${escapeHtml(slugify(g.code))}" class="mono" style="font-weight:600;">${escapeHtml(s.code)}</a><div class="cell-sub">${escapeHtml(g.title)}</div>`
+      : `<span class="mono" style="font-weight:600;">${escapeHtml(s.code)}</span>`;
+    const sampleCo = s.topCompany;
+    const sampleCell = sampleCo?.slug
+      ? `<a href="/company/${escapeHtml(sampleCo.slug)}">${escapeHtml(sampleCo.name)}</a> <span class="docket-note">(${escapeHtml(sampleCo.state)})</span>`
+      : 'N/A';
+    return `<tr>
+      <td class="mono">#${idx + 1}</td>
+      <td>${codeCell}</td>
+      <td class="right mono">${s.count.toLocaleString('en-US')}</td>
+      <td>${sampleCell}</td>
+      <td class="right mono">${escapeHtml(fmtUsd(s.totalPen))}</td>
+    </tr>`;
+  }).join('');
+
+  const faqs = [
+    {
+      q: 'What are the most cited OSHA standards in 2027?',
+      a: `Across ${pool.length.toLocaleString('en-US')} real OSHA inspections in our current mirror, top cited 29 CFR standards include Fall Protection (29 CFR 1926.501), Hazard Communication (29 CFR 1910.1200), Ladders (1926.1053), Lockout/Tagout (1910.147), and Machine Guarding (1910.212).`,
+    },
+    {
+      q: 'How can I find companies recently cited for a specific 29 CFR code?',
+      a: 'Click any 29 CFR standard link or example employer on this page to view cited companies, exact inspection numbers, initial vs. current penalties, and state hubs.',
+    },
+  ];
+
+  const html = renderSeoShell({
+    title: '2027 OSHA Top Cited Standards & Fines | PenaltyIndex',
+    description: 'Explore the top cited 29 CFR OSHA safety standards in 2027 by inspection count, penalty ranges, and real employers fined across US workplaces.',
+    canonicalUrl,
+    breadcrumbs: [
+      { label: 'Home', href: '/' },
+      { label: 'Directory', href: '/directory' },
+      { label: '2027 OSHA Top Standards' },
+    ],
+    jsonLd: [
+      {
+        '@context': 'https://schema.org',
+        '@type': 'WebPage',
+        name: '2027 OSHA Most Cited Standards & Codes',
+        url: canonicalUrl,
+        isAccessibleForFree: true,
+      },
+      toFaqJsonLd(faqs),
+    ],
+    bodyHtml: `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">2027 OSHA Most Cited Standards &amp; 29 CFR Codes</h1>
+          <p class="page-subtitle">Empirical ranking of the most frequently cited 29 CFR workplace safety standards across ${pool.length.toLocaleString('en-US')} real OSHA inspection records.</p>
+        </div>
+        <a href="/top-fines-2027" class="btn btn-primary" style="text-decoration:none;">View 2027 Top Fines →</a>
+      </div>
+      <section class="panel panel-pad">
+        <h2 class="panel-title" style="margin-bottom:6px;">Top 10 Most Cited 29 CFR Sections in Live Sample</h2>
+        <p class="panel-desc" style="margin-bottom:14px;">Counted across distinct inspections citing each 29 CFR section.</p>
+        <div class="chart-grid">${barsHtml}</div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2 class="panel-title">Top 15 Cited OSHA Standards</h2></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Rank</th><th>29 CFR Standard</th><th class="right">Inspections</th><th>Highest-Fine Example</th><th class="right">Linked Inspection Fines</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table></div>
+      </section>
+      ${renderFaqSection(faqs)}
+      <section class="panel panel-pad">
+        <h2 class="panel-title" style="margin-bottom:10px;">Detailed Violation Code Guides</h2>
+        <div class="seo-code-grid">${renderAllCodeGuidesGrid('')}</div>
+      </section>`,
+  });
+
+  if (topStandards.length > 0) seoHtmlCache.set(canonicalUrl, { ts: Date.now(), html });
   res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
   res.type('html').send(html);
 });
